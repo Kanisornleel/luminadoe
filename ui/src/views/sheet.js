@@ -1,0 +1,2515 @@
+/**
+ * LuminaDOE — Design Summary, Interactive Design Sheet & Study Notes Views
+ * Zero dependencies, ES2022.
+ *
+ * Exports:
+ *   - renderSummary(container, ctx)
+ *   - renderSheet(container, ctx)
+ *   - renderNotes(container, ctx)
+ *   - openImportModal(ctx, opts?)
+ */
+
+import {
+  api,
+  copyText,
+  downloadBase64,
+  downloadText,
+  fileToBase64,
+  fileToText,
+} from '../api.js';
+import { formatNum, getLang, t } from '../i18n.js';
+
+const MAX_UNDO_HISTORY = 20;
+
+// Undo / Redo stacks scoped per active design reference identity
+let undoStack = [];
+let redoStack = [];
+let trackedDesignRef = null;
+
+// Track active render generation per container to avoid redundant double renders
+// if ctx.updateDesign synchronously triggers a full view re-render.
+const containerRenderGen = new WeakMap();
+
+/* ==========================================================================
+   Shared Helpers
+   ========================================================================== */
+
+function bi(en, th) {
+  return getLang() === 'th' ? th : en;
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function deepClone(obj) {
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(obj);
+    } catch {
+      // Fallback to JSON clone below
+    }
+  }
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function factorSymbol(index) {
+  let n = index + 1;
+  let out = '';
+  while (n > 0) {
+    n -= 1;
+    out = String.fromCharCode(65 + (n % 26)) + out;
+    n = Math.floor(n / 26);
+  }
+  return out;
+}
+
+function isNumericFactor(f) {
+  return String(f?.type || '').toLowerCase() !== 'categoric';
+}
+
+function formatDesignKind(kind) {
+  const map = {
+    CentralComposite: bi('Central Composite (CCD)', 'Central Composite (CCD)'),
+    BoxBehnken: bi('Box-Behnken (BBD)', 'Box-Behnken (BBD)'),
+    TwoLevelFactorial: bi('2-Level Factorial (2^k)', 'แฟกทอเรียล 2 ระดับ (2^k)'),
+    FractionalFactorial: bi('Fractional Factorial', 'แฟกทอเรียลเศษส่วน'),
+    PlackettBurman: bi('Plackett-Burman', 'Plackett-Burman'),
+    GeneralFactorial: bi('General Factorial', 'แฟกทอเรียลหลายระดับ'),
+    HistoricalData: bi('Historical / Custom Data', 'ข้อมูลที่มีอยู่แล้ว / กำหนดเอง'),
+  };
+  return map[kind] || kind || '—';
+}
+
+function pointTypeBadgeClass(pt) {
+  switch (pt) {
+    case 'Factorial':
+      return 'badge-primary';
+    case 'Axial':
+      return 'badge-info';
+    case 'Center':
+      return 'badge-violet';
+    case 'Edge':
+      return 'badge-good';
+    case 'Vertex':
+      return 'badge-warn';
+    default:
+      return 'badge-neutral';
+  }
+}
+
+function pointTypeRowClass(pt) {
+  if (pt === 'Center') return 'row-center';
+  if (pt === 'Axial') return 'row-axial';
+  return '';
+}
+
+function parseNullableNumber(raw) {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  const s = String(raw).trim();
+  if (
+    s === '' ||
+    s === '-' ||
+    s === '—' ||
+    /^n\/?a$/i.test(s) ||
+    /^null$/i.test(s) ||
+    /^nan$/i.test(s)
+  ) {
+    return { ok: true, value: null };
+  }
+  const cleaned = s.replace(/,/g, '');
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return { ok: false, value: null };
+  return { ok: true, value: n };
+}
+
+function formatCellNum(v) {
+  if (v === null || v === undefined || v === '') return '';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '';
+  // Preserve readable precision without trailing noise
+  return Number(n.toPrecision(10)).toString();
+}
+
+function collectAnalysesList(ctx) {
+  const design = ctx?.state?.design;
+  const raw = ctx?.state?.analyses;
+  const list = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === 'object') list.push(item);
+    }
+  } else if (raw instanceof Map) {
+    for (const item of raw.values()) {
+      if (item && typeof item === 'object') list.push(item);
+    }
+  } else if (raw && typeof raw === 'object') {
+    const keys = Object.keys(raw).sort((a, b) => Number(a) - Number(b));
+    for (const k of keys) {
+      if (raw[k] && typeof raw[k] === 'object') list.push(raw[k]);
+    }
+  }
+  if (!list.length && design?.responses?.length && typeof ctx?.getAnalysisConfig === 'function') {
+    for (let i = 0; i < design.responses.length; i++) {
+      const cfg = ctx.getAnalysisConfig(i);
+      if (cfg) list.push(cfg);
+    }
+  }
+  return list;
+}
+
+function syncUndoDesignTracking(design) {
+  if (!design) {
+    undoStack = [];
+    redoStack = [];
+    trackedDesignRef = null;
+    return;
+  }
+  // Reset stacks only if a brand-new design (different name/structure identity) was loaded
+  if (trackedDesignRef && trackedDesignRef !== design) {
+    const sameIdentity =
+      trackedDesignRef.name === design.name &&
+      trackedDesignRef.kind === design.kind &&
+      trackedDesignRef.factors?.length === design.factors?.length;
+    if (!sameIdentity) {
+      undoStack = [];
+      redoStack = [];
+    }
+  }
+  trackedDesignRef = design;
+}
+
+function pushUndoSnapshot(design) {
+  if (!design) return;
+  undoStack.push(deepClone(design));
+  if (undoStack.length > MAX_UNDO_HISTORY) {
+    undoStack.shift();
+  }
+  redoStack = [];
+}
+
+function getDistinctBlockCount(rows) {
+  const set = new Set();
+  for (const r of rows || []) {
+    if (!r.ignored) set.add(r.block || 1);
+  }
+  if (set.size === 0 && rows?.length) {
+    for (const r of rows) set.add(r.block || 1);
+  }
+  return Math.max(1, set.size);
+}
+
+function renderEmptyDesignState(container, ctx) {
+  container.innerHTML = `
+    <div class="stage-content">
+      <div class="glass-panel empty-state">
+        <div style="font-size:2rem;opacity:0.75;">⚗️</div>
+        <h2 class="empty-state-title">${escapeHtml(t('app.noDesign'))}</h2>
+        <p class="text-muted">${escapeHtml(t('wizard.subtitle'))}</p>
+        <div class="flex gap-2 mt-2">
+          <button type="button" class="glass-btn-primary" data-action="go-wizard">
+            ${escapeHtml(t('nav.wizard'))}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+  container.querySelector('[data-action="go-wizard"]')?.addEventListener('click', () => {
+    ctx.navigate?.('wizard');
+  });
+}
+
+function safeUpdateAndMaybeRerender(container, ctx, mutator, rerenderFn) {
+  const nextGen = (containerRenderGen.get(container) || 0) + 1;
+  containerRenderGen.set(container, nextGen);
+  ctx.updateDesign?.(mutator);
+  trackedDesignRef = ctx.state?.design || null;
+  // If ctx.updateDesign did NOT trigger a synchronous re-render of this view, refresh now
+  if (containerRenderGen.get(container) === nextGen && container.isConnected && rerenderFn) {
+    rerenderFn();
+  }
+}
+
+/* ==========================================================================
+   Shared Export Helper (.doex, .csv, .xlsx, .docx, .html)
+   ========================================================================== */
+
+async function performExport(format, ctx) {
+  const design = ctx.state?.design;
+  if (!design) {
+    ctx.toast?.(t('app.noDesign'), 'warn');
+    return;
+  }
+  const analyses = collectAnalysesList(ctx);
+  const lang = ctx.state?.lang || getLang();
+
+  try {
+    if (format === 'xlsx' || format === 'docx') {
+      const res = await api.exportBinaryBase64({
+        format,
+        table: design,
+        analyses,
+        lang,
+      });
+      downloadBase64(res.filename, res.base64, res.mime);
+      ctx.toast?.(
+        bi(`Exported ${res.filename}`, `ส่งออกไฟล์ ${res.filename} เรียบร้อยแล้ว`),
+        'good'
+      );
+    } else {
+      const apiFormat = format === 'html' ? 'html_report' : format;
+      const res = await api.exportText({
+        format: apiFormat,
+        table: design,
+        analyses,
+        lang,
+      });
+      downloadText(res.filename, res.content, res.mime);
+      ctx.toast?.(
+        bi(`Exported ${res.filename}`, `ส่งออกไฟล์ ${res.filename} เรียบร้อยแล้ว`),
+        'good'
+      );
+    }
+  } catch (err) {
+    ctx.toast?.(err?.message || String(err), 'error');
+  }
+}
+
+/* ==========================================================================
+   Client-Side Delimited Preview Parser (CSV / TSV) for Import Modal
+   ========================================================================== */
+
+function detectDelimiter(text) {
+  const firstLines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 5);
+  const sample = firstLines.join('\n');
+  const tabs = (sample.match(/\t/g) || []).length;
+  const commas = (sample.match(/,/g) || []).length;
+  const semis = (sample.match(/;/g) || []).length;
+  if (tabs >= commas && tabs >= semis && tabs > 0) return '\t';
+  if (semis > commas && semis > 0) return ';';
+  return ',';
+}
+
+function parseDelimitedPreview(text, delim) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  const s = String(text || '');
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delim) {
+      row.push(cell.trim());
+      cell = '';
+    } else if (ch === '\r') {
+      // handled on \n or standalone
+      if (s[i + 1] === '\n') i += 1;
+      row.push(cell.trim());
+      if (row.some((c) => c !== '')) rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell.trim());
+      if (row.some((c) => c !== '')) rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.trim());
+    if (row.some((c) => c !== '')) rows.push(row);
+  }
+
+  if (!rows.length) return { headers: [], previewRows: [] };
+  const headers = rows[0];
+  const previewRows = rows.slice(1, 13);
+  return { headers, previewRows };
+}
+
+function looksLikeExportedCsv(headers) {
+  if (!headers || headers.length < 5) return false;
+  const norm = headers.slice(0, 4).map((h) => String(h || '').trim().toLowerCase());
+  return (
+    (norm[0] === 'std' || norm[0] === 'std_order' || norm[0] === 'std order') &&
+    (norm[1] === 'run' || norm[1] === 'run_order' || norm[1] === 'run order') &&
+    norm[2] === 'block'
+  );
+}
+
+function guessResponseColumnIndices(headers, previewRows) {
+  if (!headers || headers.length < 2) return [];
+  const metaRegex = /^(std|std_order|run|run_order|block|point\s*type|point_type|ignored|note|notes)$/i;
+  const respHintRegex = /^(r\d+|y\d*|yield|response|viscosity|rate|conversion|strength|mw|output|target)/i;
+
+  const hinted = [];
+  for (let i = 0; i < headers.length; i++) {
+    const h = String(headers[i] || '').trim();
+    if (metaRegex.test(h)) continue;
+    if (respHintRegex.test(h)) hinted.push(i);
+  }
+  if (hinted.length > 0 && hinted.length < headers.length) {
+    return hinted;
+  }
+
+  // Fallback: last non-meta column that looks numeric
+  for (let i = headers.length - 1; i >= 1; i--) {
+    const h = String(headers[i] || '').trim();
+    if (metaRegex.test(h)) continue;
+    const vals = previewRows.map((r) => r[i]).filter((v) => v !== undefined && v !== '');
+    if (!vals.length || vals.every((v) => Number.isFinite(Number(String(v).replace(/,/g, ''))))) {
+      return [i];
+    }
+  }
+  return [headers.length - 1];
+}
+
+/* ==========================================================================
+   Clean Import Modal (.doex / .dxpx / .xlsx / .csv / .tsv)
+   ========================================================================== */
+
+export function openImportModal(ctx, opts = {}) {
+  // Remove any existing import modal
+  document.querySelectorAll('.luminadoe-import-modal').forEach((el) => el.remove());
+
+  const modalState = {
+    mode: 'idle', // 'idle' | 'text' | 'xlsx'
+    format: 'csv', // 'csv' | 'tsv' | 'exported_csv' | 'doex' | 'dxpx' | 'xlsx'
+    filename: '',
+    designName: '',
+    textContent: '',
+    xlsxBase64: '',
+    headers: [],
+    previewRows: [],
+    responseCols: new Set(),
+    useExportedCsv: false,
+    exportedNumResponses: 1,
+    loading: false,
+    error: '',
+  };
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay luminadoe-import-modal';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+
+  function closeModal() {
+    window.removeEventListener('keydown', onKeyDown);
+    overlay.remove();
+  }
+
+  function onKeyDown(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  }
+  window.addEventListener('keydown', onKeyDown);
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) closeModal();
+  });
+
+  async function loadFile(file) {
+    if (!file) return;
+    modalState.error = '';
+    modalState.filename = file.name || 'imported';
+    const stem = modalState.filename.replace(/\.[^.]+$/, '') || 'Imported Design';
+    modalState.designName = stem;
+    const ext = (modalState.filename.split('.').pop() || '').toLowerCase();
+
+    try {
+      modalState.loading = true;
+      renderModal();
+
+      if (ext === 'xlsx') {
+        const b64 = await fileToBase64(file);
+        modalState.mode = 'xlsx';
+        modalState.format = 'xlsx';
+        modalState.xlsxBase64 = b64;
+        modalState.textContent = '';
+
+        // Inspect columns & preview via Rust engine
+        const inspected = await api.importXlsxBase64({
+          base64: b64,
+          name: stem,
+          response_cols: null,
+        });
+        modalState.headers = inspected.headers || [];
+        modalState.previewRows = (inspected.preview_rows || []).slice(0, 12);
+        const guessed = guessResponseColumnIndices(modalState.headers, modalState.previewRows);
+        modalState.responseCols = new Set(guessed);
+      } else {
+        const text = await fileToText(file);
+        modalState.mode = 'text';
+        modalState.textContent = text;
+        modalState.xlsxBase64 = '';
+
+        if (ext === 'doex' || ext === 'json') {
+          modalState.format = 'doex';
+          modalState.headers = [];
+          modalState.previewRows = [];
+          modalState.responseCols = new Set();
+        } else if (ext === 'dxpx' || ext === 'xml') {
+          modalState.format = 'dxpx';
+          modalState.headers = [];
+          modalState.previewRows = [];
+          modalState.responseCols = new Set();
+        } else {
+          const isTsv = ext === 'tsv' || detectDelimiter(text) === '\t';
+          modalState.format = isTsv ? 'tsv' : 'csv';
+          const delim = isTsv ? '\t' : detectDelimiter(text);
+          const { headers, previewRows } = parseDelimitedPreview(text, delim);
+          modalState.headers = headers;
+          modalState.previewRows = previewRows;
+          modalState.useExportedCsv = !isTsv && looksLikeExportedCsv(headers);
+          const guessed = guessResponseColumnIndices(headers, previewRows);
+          modalState.responseCols = new Set(guessed);
+          modalState.exportedNumResponses = Math.max(1, guessed.length);
+        }
+      }
+    } catch (err) {
+      modalState.error = err?.message || String(err);
+    } finally {
+      modalState.loading = false;
+      renderModal();
+    }
+  }
+
+  function parsePastedText(text) {
+    modalState.error = '';
+    modalState.textContent = text;
+    const trimmed = String(text || '').trim();
+    if (!trimmed) {
+      modalState.mode = 'idle';
+      modalState.headers = [];
+      modalState.previewRows = [];
+      modalState.responseCols = new Set();
+      renderModal();
+      return;
+    }
+
+    modalState.mode = 'text';
+    if (!modalState.designName) modalState.designName = bi('Imported Data', 'ข้อมูลที่นำเข้า');
+
+    if (trimmed.startsWith('{') && trimmed.includes('"factors"')) {
+      modalState.format = 'doex';
+      modalState.headers = [];
+      modalState.previewRows = [];
+    } else if (trimmed.startsWith('<') && /<design/i.test(trimmed)) {
+      modalState.format = 'dxpx';
+      modalState.headers = [];
+      modalState.previewRows = [];
+    } else {
+      const delim = detectDelimiter(trimmed);
+      modalState.format = delim === '\t' ? 'tsv' : 'csv';
+      const { headers, previewRows } = parseDelimitedPreview(trimmed, delim);
+      modalState.headers = headers;
+      modalState.previewRows = previewRows;
+      modalState.useExportedCsv = delim !== '\t' && looksLikeExportedCsv(headers);
+      const guessed = guessResponseColumnIndices(headers, previewRows);
+      modalState.responseCols = new Set(guessed);
+      modalState.exportedNumResponses = Math.max(1, guessed.length);
+    }
+    renderModal();
+  }
+
+  async function commitImport() {
+    modalState.error = '';
+    const name = modalState.designName.trim() || bi('Imported Design', 'แผนการทดลองที่นำเข้า');
+
+    try {
+      modalState.loading = true;
+      renderModal();
+
+      if (modalState.mode === 'xlsx') {
+        const responseCols = Array.from(modalState.responseCols).sort((a, b) => a - b);
+        const res = await api.importXlsxBase64({
+          base64: modalState.xlsxBase64,
+          name,
+          response_cols: responseCols.length ? responseCols : null,
+        });
+        await Promise.resolve(ctx.setDesign?.(res.design, []));
+        ctx.toast?.(
+          bi(
+            `Imported "${res.design.name}" (${res.design.rows.length} runs)`,
+            `นำเข้า "${res.design.name}" (${res.design.rows.length} แถว) เรียบร้อยแล้ว`
+          ),
+          'good'
+        );
+        closeModal();
+        ctx.navigate?.('sheet');
+        return;
+      }
+
+      if (!modalState.textContent.trim()) {
+        modalState.error = bi(
+          'Choose a file or paste data to import.',
+          'กรุณาเลือกไฟล์หรือวางข้อมูลที่ต้องการนำเข้า'
+        );
+        modalState.loading = false;
+        renderModal();
+        return;
+      }
+
+      const fmt =
+        modalState.format === 'csv' && modalState.useExportedCsv
+          ? 'exported_csv'
+          : modalState.format;
+
+      const payload = {
+        format: fmt,
+        content: modalState.textContent,
+        name,
+      };
+      if (fmt === 'csv' || fmt === 'tsv') {
+        const cols = Array.from(modalState.responseCols).sort((a, b) => a - b);
+        if (cols.length > 0) {
+          payload.response_cols = cols;
+        } else {
+          payload.num_responses = 0;
+        }
+      } else if (fmt === 'exported_csv') {
+        payload.num_responses = Math.max(1, Number(modalState.exportedNumResponses) || 1);
+      }
+
+      const res = await api.importText(payload);
+      await Promise.resolve(ctx.setDesign?.(res.design, res.analyses || []));
+      ctx.toast?.(
+        bi(
+          `Imported "${res.design.name}" (${res.design.rows.length} runs)`,
+          `นำเข้า "${res.design.name}" (${res.design.rows.length} แถว) เรียบร้อยแล้ว`
+        ),
+        'good'
+      );
+      closeModal();
+      ctx.navigate?.('sheet');
+    } catch (err) {
+      modalState.error = err?.message || String(err);
+      modalState.loading = false;
+      renderModal();
+    }
+  }
+
+  function renderModal() {
+    const isTabular =
+      (modalState.format === 'csv' ||
+        modalState.format === 'tsv' ||
+        modalState.format === 'xlsx') &&
+      modalState.headers.length > 0;
+
+    const colPillsHtml = isTabular
+      ? modalState.headers
+          .map((h, idx) => {
+            const isResp = modalState.responseCols.has(idx);
+            return `
+              <button
+                type="button"
+                class="term-chip ${isResp ? 'selected' : ''}"
+                data-toggle-col="${idx}"
+                title="${escapeHtml(
+                  bi(
+                    'Click to toggle Factor vs Response column',
+                    'คลิกเพื่อสลับระหว่างคอลัมน์ปัจจัย (Factor) และผลตอบสนอง (Response)'
+                  )
+                )}"
+              >
+                <span>${escapeHtml(h || `Col ${idx + 1}`)}</span>
+                <span class="glass-badge ${isResp ? 'badge-good' : 'badge-neutral'}" style="padding:0 5px;">
+                  ${escapeHtml(isResp ? t('common.response') : t('common.factor'))}
+                </span>
+              </button>
+            `;
+          })
+          .join('')
+      : '';
+
+    const previewTableHtml = isTabular
+      ? `
+        <div class="scientific-surface mt-3">
+          <div class="scientific-surface-header">
+            <h4 class="scientific-surface-title">
+              ${escapeHtml(bi('Column Preview & Response Selection', 'ตัวอย่างตารางและเลือกคอลัมน์ผลตอบสนอง'))}
+            </h4>
+            <span class="glass-badge badge-primary">
+              ${escapeHtml(
+                bi(
+                  `${modalState.headers.length} columns · ${modalState.responseCols.size} response(s)`,
+                  `${modalState.headers.length} คอลัมน์ · ${modalState.responseCols.size} ผลตอบสนอง`
+                )
+              )}
+            </span>
+          </div>
+          <div class="scientific-surface-body">
+            <div class="form-hint mb-2">
+              ${escapeHtml(
+                bi(
+                  'Click any column chip below to mark it as a Response (green) or Factor (neutral):',
+                  'คลิกป้ายชื่อคอลัมน์ด้านล่างเพื่อสลับเป็นคอลัมน์ผลตอบสนอง (สีเขียว) หรือปัจจัย:'
+                )
+              )}
+            </div>
+            <div class="term-checklist mb-3">${colPillsHtml}</div>
+            ${
+              modalState.format === 'csv' && looksLikeExportedCsv(modalState.headers)
+                ? `
+                <label class="flex items-center gap-2 mb-3 text-xs">
+                  <input type="checkbox" data-field="useExportedCsv" ${modalState.useExportedCsv ? 'checked' : ''} />
+                  <span>${escapeHtml(
+                    bi(
+                      'Detected LuminaDOE/Design-Expert metadata columns (Std, Run, Block, Point Type) — import preserving metadata',
+                      'ตรวจพบคอลัมน์ Std, Run, Block, Point Type — นำเข้าโดยคงโครงสร้างเมทาดาทาเดิม'
+                    )
+                  )}</span>
+                </label>
+              `
+                : ''
+            }
+            <div style="max-height:220px;overflow:auto;border:1px solid var(--sci-border);border-radius:var(--radius-sm);">
+              <table class="stat-table">
+                <thead>
+                  <tr>
+                    ${modalState.headers
+                      .map((h, idx) => {
+                        const isResp = modalState.responseCols.has(idx);
+                        return `<th style="${
+                          isResp ? 'background:var(--sci-header-response);' : 'background:var(--sci-header-factor);'
+                        }">${escapeHtml(h || `Col ${idx + 1}`)}</th>`;
+                      })
+                      .join('')}
+                  </tr>
+                </thead>
+                <tbody>
+                  ${modalState.previewRows
+                    .slice(0, 8)
+                    .map(
+                      (r) =>
+                        `<tr>${modalState.headers
+                          .map((_, idx) => `<td>${escapeHtml(r[idx] ?? '')}</td>`)
+                          .join('')}</tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `
+      : '';
+
+    const canSubmit =
+      !modalState.loading &&
+      (modalState.mode === 'xlsx' || modalState.textContent.trim().length > 0);
+
+    overlay.innerHTML = `
+      <div class="glass-modal modal-dialog modal-lg">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title">${escapeHtml(t('import.title'))}</h3>
+            <div class="text-xs text-muted">${escapeHtml(t('import.subtitle'))}</div>
+          </div>
+          <button type="button" class="glass-btn glass-btn-ghost glass-btn-icon" data-action="close" aria-label="${escapeHtml(t('common.close'))}">✕</button>
+        </div>
+
+        <div class="modal-body">
+          ${
+            modalState.error
+              ? `<div class="alert-critical mb-3"><span class="alert-icon">⚠️</span><div class="alert-content">${escapeHtml(modalState.error)}</div></div>`
+              : ''
+          }
+
+          <div
+            class="glass-card p-4 text-center"
+            data-dropzone="true"
+            style="border-style:dashed;border-width:1.5px;cursor:pointer;"
+          >
+            <input
+              type="file"
+              accept=".doex,.dxpx,.xlsx,.csv,.tsv,.txt,.json,.xml"
+              style="display:none;"
+              data-file-input="true"
+            />
+            <div style="font-size:1.4rem;margin-bottom:4px;">📂</div>
+            <div style="font-weight:600;">${escapeHtml(t('import.dropHint'))}</div>
+            <div class="text-xs text-muted mt-2">
+              ${
+                modalState.filename
+                  ? `${escapeHtml(bi('Selected file:', 'ไฟล์ที่เลือก:'))} <strong>${escapeHtml(modalState.filename)}</strong> (${escapeHtml(modalState.format.toUpperCase())})`
+                  : escapeHtml(bi('Drop file here or click to browse', 'ลากไฟล์มาวางที่นี่ หรือคลิกเพื่อเลือกไฟล์'))
+              }
+            </div>
+          </div>
+
+          <div class="form-grid mt-3">
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(t('wizard.designName'))}</label>
+              <input
+                type="text"
+                class="glass-input"
+                data-field="designName"
+                value="${escapeHtml(modalState.designName)}"
+                placeholder="${escapeHtml(bi('e.g. Imported Experiment', 'เช่น ข้อมูลการทดลองที่นำเข้า'))}"
+              />
+            </div>
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(bi('Detected Format', 'รูปแบบไฟล์ที่ตรวจพบ'))}</label>
+              <select class="glass-select" data-field="format" ${modalState.mode === 'xlsx' ? 'disabled' : ''}>
+                <option value="csv" ${modalState.format === 'csv' ? 'selected' : ''}>CSV (Comma / Semicolon)</option>
+                <option value="tsv" ${modalState.format === 'tsv' ? 'selected' : ''}>TSV (Tab / Excel Paste)</option>
+                <option value="doex" ${modalState.format === 'doex' ? 'selected' : ''}>LuminaDOE Project (.doex)</option>
+                <option value="dxpx" ${modalState.format === 'dxpx' ? 'selected' : ''}>Design-Expert XML (.dxpx)</option>
+                ${modalState.mode === 'xlsx' ? '<option value="xlsx" selected>Excel Workbook (.xlsx)</option>' : ''}
+              </select>
+            </div>
+          </div>
+
+          ${
+            modalState.mode !== 'xlsx'
+              ? `
+              <div class="form-field mt-3">
+                <label class="form-label">${escapeHtml(bi('Or Paste CSV / TSV / .doex / .dxpx Text', 'หรือวางข้อมูล CSV / TSV / .doex / .dxpx โดยตรง'))}</label>
+                <textarea
+                  class="glass-textarea mono"
+                  data-field="pasteText"
+                  rows="4"
+                  placeholder="Time,Temp,Yield&#10;80,170,76.5&#10;90,170,78.0"
+                >${escapeHtml(modalState.textContent)}</textarea>
+              </div>
+            `
+              : ''
+          }
+
+          ${
+            modalState.loading
+              ? `<div class="flex items-center gap-2 mt-3 text-xs text-muted"><span class="loading-spinner"></span><span>${escapeHtml(t('common.loading'))}</span></div>`
+              : ''
+          }
+
+          ${previewTableHtml}
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="glass-btn" data-action="close">${escapeHtml(t('common.cancel'))}</button>
+          <button type="button" class="glass-btn-primary" data-action="import" ${canSubmit ? '' : 'disabled'}>
+            ${modalState.loading ? '<span class="loading-spinner"></span>' : ''}
+            <span>${escapeHtml(t('import.action'))}</span>
+          </button>
+        </div>
+      </div>
+    `;
+
+    // Wire listeners
+    overlay.querySelectorAll('[data-action="close"]').forEach((btn) =>
+      btn.addEventListener('click', closeModal)
+    );
+    overlay.querySelector('[data-action="import"]')?.addEventListener('click', commitImport);
+
+    const dropzone = overlay.querySelector('[data-dropzone="true"]');
+    const fileInput = overlay.querySelector('[data-file-input="true"]');
+    dropzone?.addEventListener('click', () => fileInput?.click());
+    fileInput?.addEventListener('change', (e) => {
+      const f = e.target.files?.[0];
+      if (f) loadFile(f);
+    });
+    dropzone?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.style.borderColor = 'var(--accent-primary)';
+    });
+    dropzone?.addEventListener('dragleave', () => {
+      dropzone.style.borderColor = '';
+    });
+    dropzone?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.style.borderColor = '';
+      const f = e.dataTransfer?.files?.[0];
+      if (f) loadFile(f);
+    });
+
+    overlay.querySelector('[data-field="designName"]')?.addEventListener('input', (e) => {
+      modalState.designName = e.target.value;
+    });
+    overlay.querySelector('[data-field="format"]')?.addEventListener('change', (e) => {
+      modalState.format = e.target.value;
+      if (modalState.textContent && (modalState.format === 'csv' || modalState.format === 'tsv')) {
+        const delim = modalState.format === 'tsv' ? '\t' : detectDelimiter(modalState.textContent);
+        const { headers, previewRows } = parseDelimitedPreview(modalState.textContent, delim);
+        modalState.headers = headers;
+        modalState.previewRows = previewRows;
+        modalState.responseCols = new Set(guessResponseColumnIndices(headers, previewRows));
+      }
+      renderModal();
+    });
+    overlay.querySelector('[data-field="pasteText"]')?.addEventListener('change', (e) => {
+      parsePastedText(e.target.value);
+    });
+    overlay.querySelector('[data-field="useExportedCsv"]')?.addEventListener('change', (e) => {
+      modalState.useExportedCsv = e.target.checked;
+      renderModal();
+    });
+
+    overlay.querySelectorAll('[data-toggle-col]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-toggle-col'));
+        if (modalState.responseCols.has(idx)) {
+          modalState.responseCols.delete(idx);
+        } else {
+          modalState.responseCols.add(idx);
+        }
+        modalState.exportedNumResponses = Math.max(1, modalState.responseCols.size);
+        renderModal();
+      });
+    });
+  }
+
+  document.body.appendChild(overlay);
+  renderModal();
+
+  if (opts?.initialFile) {
+    loadFile(opts.initialFile);
+  }
+}
+
+/* ==========================================================================
+   1. renderSummary(container, ctx) — Design -> Summary
+   ========================================================================== */
+
+export function renderSummary(container, ctx) {
+  const design = ctx.state?.design;
+  if (!design) {
+    renderEmptyDesignState(container, ctx);
+    return () => {};
+  }
+
+  syncUndoDesignTracking(design);
+  containerRenderGen.set(container, (containerRenderGen.get(container) || 0) + 1);
+
+  const rerender = () => renderSummary(container, ctx);
+
+  const totalRuns = design.rows?.length || 0;
+  const ignoredRuns = (design.rows || []).filter((r) => r.ignored).length;
+  const activeRuns = totalRuns - ignoredRuns;
+  const blocks = getDistinctBlockCount(design.rows);
+  const factors = design.factors || [];
+  const responses = design.responses || [];
+  const numNumeric = factors.filter(isNumericFactor).length;
+  const numCategoric = factors.length - numNumeric;
+
+  // Compute per-factor observed ranges
+  const factorObsStats = factors.map((f, fi) => {
+    const activeVals = (design.rows || [])
+      .filter((r) => !r.ignored)
+      .map((r) => r.factors?.[fi]);
+    if (isNumericFactor(f)) {
+      const nums = activeVals.map(Number).filter(Number.isFinite);
+      if (!nums.length) return '—';
+      const mn = Math.min(...nums);
+      const mx = Math.max(...nums);
+      return `${formatNum(mn, 3, { trimZeros: true })} .. ${formatNum(mx, 3, { trimZeros: true })}`;
+    }
+    const unique = new Set(activeVals.map((v) => String(v ?? '')));
+    return `${unique.size} ${bi('levels used', 'ระดับที่ใช้')}`;
+  });
+
+  // Compute per-response summary stats
+  const respStats = responses.map((resp, ri) => {
+    const vals = (design.rows || [])
+      .filter((r) => !r.ignored)
+      .map((r) => r.responses?.[ri])
+      .filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)))
+      .map(Number);
+    const n = vals.length;
+    if (!n) {
+      return { n: 0, min: null, max: null, mean: null, ratio: null };
+    }
+    const min = Math.min(...vals);
+    const max = Math.max(...vals);
+    const mean = vals.reduce((a, b) => a + b, 0) / n;
+    const ratio = min > 0 ? max / min : null;
+    return { n, min, max, mean, ratio };
+  });
+
+  const missingRespTotal = responses.reduce(
+    (sum, _, ri) => sum + Math.max(0, activeRuns - respStats[ri].n),
+    0
+  );
+
+  container.innerHTML = `
+    <div class="stage-content">
+      <div class="view-header">
+        <div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <h1 class="view-title">${escapeHtml(t('nav.summary'))}</h1>
+            <span class="glass-badge badge-primary">${escapeHtml(formatDesignKind(design.kind))}</span>
+          </div>
+          <p class="view-subtitle">
+            ${escapeHtml(
+              bi(
+                'Inspect and edit factor definitions, response variables, and study structure before evaluation or ANOVA.',
+                'ตรวจสอบและแก้ไขรายละเอียดปัจจัย ตัวแปรผลตอบสนอง และโครงสร้างแผนการทดลองก่อนประเมินหรือวิเคราะห์ ANOVA'
+              )
+            )}
+          </p>
+        </div>
+        <div class="view-actions">
+          <button type="button" class="glass-btn" data-nav="sheet">
+            <span>📊</span>
+            <span>${escapeHtml(bi('Go to Design Sheet', 'ไปที่ตารางการทดลอง'))}</span>
+          </button>
+          <button type="button" class="glass-btn" data-nav="evaluation">
+            <span>🎯</span>
+            <span>${escapeHtml(t('eval.runEval'))}</span>
+          </button>
+          <button type="button" class="glass-btn-primary" data-nav="analysis" ${responses.length ? '' : 'disabled'}>
+            <span>⚡</span>
+            <span>${escapeHtml(bi('Start Analysis', 'เริ่มการวิเคราะห์ ANOVA'))}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Editable Study Name Strip -->
+      <div class="glass-panel p-3 flex items-center justify-between gap-3 flex-wrap">
+        <div class="flex items-center gap-3" style="flex:1;min-width:260px;">
+          <label class="form-label" style="white-space:nowrap;">${escapeHtml(t('wizard.designName'))}</label>
+          <input
+            type="text"
+            class="glass-input"
+            data-summary-name="true"
+            value="${escapeHtml(design.name || '')}"
+            style="max-width:440px;font-weight:600;"
+          />
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" class="glass-btn glass-btn-sm" data-nav="notes">
+            <span>📝</span>
+            <span>${escapeHtml(t('nav.notes'))}</span>
+          </button>
+          <button type="button" class="glass-btn glass-btn-sm" data-nav="wizard">
+            <span>✨</span>
+            <span>${escapeHtml(t('ribbon.newDesign'))}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- KPI Metric Cards -->
+      <div class="kpi-grid">
+        <div class="glass-card kpi-card kpi-primary">
+          <span class="kpi-label">${escapeHtml(bi('Design Type', 'ประเภทแผน'))}</span>
+          <span class="kpi-value" style="font-size:1.0rem;font-family:var(--font-sans);">${escapeHtml(formatDesignKind(design.kind))}</span>
+          <span class="kpi-sub">${escapeHtml(design.kind)}</span>
+        </div>
+        <div class="glass-card kpi-card">
+          <span class="kpi-label">${escapeHtml(bi('Total Runs', 'จำนวนการทดลอง'))}</span>
+          <span class="kpi-value">${totalRuns}</span>
+          <span class="kpi-sub">${escapeHtml(t('app.runsCount', { count: totalRuns }))}</span>
+        </div>
+        <div class="glass-card kpi-card kpi-good">
+          <span class="kpi-label">${escapeHtml(bi('Active Runs', 'แถวที่ใช้งาน'))}</span>
+          <span class="kpi-value">${activeRuns}</span>
+          <span class="kpi-sub">${totalRuns ? `${((activeRuns / totalRuns) * 100).toFixed(0)}%` : '0%'}</span>
+        </div>
+        <div class="glass-card kpi-card ${ignoredRuns > 0 ? 'kpi-warn' : ''}">
+          <span class="kpi-label">${escapeHtml(bi('Ignored Runs', 'แถวที่ยกเว้น'))}</span>
+          <span class="kpi-value">${ignoredRuns}</span>
+          <span class="kpi-sub">${escapeHtml(ignoredRuns > 0 ? bi('Excluded from fits', 'ยกเว้นจากการคำนวณ') : bi('All runs active', 'ใช้ทุกแถว'))}</span>
+        </div>
+        <div class="glass-card kpi-card">
+          <span class="kpi-label">${escapeHtml(t('wizard.blocks'))}</span>
+          <span class="kpi-value">${blocks}</span>
+          <span class="kpi-sub">${escapeHtml(blocks > 1 ? bi('Blocked study', 'มีการแบ่งบล็อก') : bi('Unblocked', 'ไม่แบ่งบล็อก'))}</span>
+        </div>
+        <div class="glass-card kpi-card">
+          <span class="kpi-label">${escapeHtml(bi('Factors', 'ปัจจัย'))}</span>
+          <span class="kpi-value">${factors.length}</span>
+          <span class="kpi-sub">${numNumeric} ${escapeHtml(bi('Num', 'ตัวเลข'))} · ${numCategoric} ${escapeHtml(bi('Cat', 'กลุ่ม'))}</span>
+        </div>
+        <div class="glass-card kpi-card ${missingRespTotal > 0 ? 'kpi-warn' : 'kpi-good'}">
+          <span class="kpi-label">${escapeHtml(bi('Responses', 'ผลตอบสนอง'))}</span>
+          <span class="kpi-value">${responses.length}</span>
+          <span class="kpi-sub">${escapeHtml(
+            missingRespTotal > 0
+              ? bi(`${missingRespTotal} missing cells`, `ว่าง ${missingRespTotal} ช่อง`)
+              : bi('Complete measurements', 'กรอกข้อมูลครบถ้วน')
+          )}</span>
+        </div>
+      </div>
+
+      <!-- Factor Definitions Table -->
+      <div class="scientific-surface">
+        <div class="scientific-surface-header">
+          <h3 class="scientific-surface-title">
+            <span>🎛️</span>
+            <span>${escapeHtml(t('notes.factorSummary'))}</span>
+            <span class="glass-badge badge-primary">${factors.length}</span>
+          </h3>
+          <span class="text-xs text-muted">
+            ${escapeHtml(
+              bi(
+                'Editing Low / High updates factor coding [-1, +1] immediately.',
+                'การแก้ไขค่าต่ำสุด/สูงสุดจะอัปเดตการเข้ารหัส [-1, +1] ทันที'
+              )
+            )}
+          </span>
+        </div>
+        <div class="stat-table-wrap">
+          <table class="stat-table">
+            <thead>
+              <tr>
+                <th style="width:64px;">${escapeHtml(t('wizard.id'))}</th>
+                <th>${escapeHtml(t('wizard.name'))}</th>
+                <th style="width:120px;">${escapeHtml(t('wizard.units'))}</th>
+                <th style="width:110px;">${escapeHtml(t('wizard.type'))}</th>
+                <th>${escapeHtml(bi('Low (-1) / Categoric Levels', 'ต่ำสุด (-1) / ระดับเชิงกลุ่ม'))}</th>
+                <th style="width:140px;">${escapeHtml(t('wizard.high'))}</th>
+                <th class="num" style="width:165px;">${escapeHtml(bi('Observed in Sheet', 'ช่วงค่าจริงในตาราง'))}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${factors
+                .map((f, fi) => {
+                  const isNum = isNumericFactor(f);
+                  return `
+                    <tr>
+                      <td><span class="factor-control-code">${escapeHtml(f.id)}</span></td>
+                      <td>
+                        <input
+                          type="text"
+                          class="glass-input sm"
+                          data-factor-field="name"
+                          data-factor-idx="${fi}"
+                          value="${escapeHtml(f.name)}"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          class="glass-input sm"
+                          data-factor-field="units"
+                          data-factor-idx="${fi}"
+                          value="${escapeHtml(f.units || '')}"
+                          placeholder="—"
+                        />
+                      </td>
+                      <td>
+                        <span class="glass-badge ${isNum ? 'badge-primary' : 'badge-violet'}">
+                          ${escapeHtml(isNum ? t('wizard.numeric') : t('wizard.categoric'))}
+                        </span>
+                      </td>
+                      ${
+                        isNum
+                          ? `
+                            <td>
+                              <input
+                                type="number"
+                                step="any"
+                                class="glass-input sm num"
+                                data-factor-field="low"
+                                data-factor-idx="${fi}"
+                                value="${escapeHtml(f.low)}"
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="number"
+                                step="any"
+                                class="glass-input sm num"
+                                data-factor-field="high"
+                                data-factor-idx="${fi}"
+                                value="${escapeHtml(f.high)}"
+                              />
+                            </td>
+                          `
+                          : `
+                            <td>
+                              <input
+                                type="text"
+                                class="glass-input sm"
+                                data-factor-field="levels"
+                                data-factor-idx="${fi}"
+                                value="${escapeHtml((f.levels || []).join(', '))}"
+                                placeholder="L1, L2, L3"
+                              />
+                            </td>
+                            <td class="text-xs text-muted">
+                              ${(f.levels || []).length} ${escapeHtml(bi('levels', 'ระดับ'))}
+                            </td>
+                          `
+                      }
+                      <td class="num text-muted">${escapeHtml(factorObsStats[fi])}</td>
+                    </tr>
+                  `;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Response Definitions Table -->
+      <div class="scientific-surface">
+        <div class="scientific-surface-header">
+          <h3 class="scientific-surface-title">
+            <span>📈</span>
+            <span>${escapeHtml(t('notes.responseSummary'))}</span>
+            <span class="glass-badge badge-good">${responses.length}</span>
+          </h3>
+          <button type="button" class="glass-btn glass-btn-sm glass-btn-success" data-action="add-response">
+            ${escapeHtml(t('wizard.addResponse'))}
+          </button>
+        </div>
+        <div class="stat-table-wrap">
+          <table class="stat-table">
+            <thead>
+              <tr>
+                <th style="width:64px;">${escapeHtml(t('wizard.id'))}</th>
+                <th>${escapeHtml(t('wizard.name'))}</th>
+                <th style="width:120px;">${escapeHtml(t('wizard.units'))}</th>
+                <th class="num" style="width:76px;">Obs (n)</th>
+                <th class="num" style="width:105px;">${escapeHtml(t('common.min'))}</th>
+                <th class="num" style="width:105px;">${escapeHtml(t('common.max'))}</th>
+                <th class="num" style="width:105px;">${escapeHtml(t('anova.mean'))}</th>
+                <th class="num" style="width:105px;">Max/Min</th>
+                <th style="width:150px;text-align:right;">${escapeHtml(bi('Actions', 'จัดการ'))}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                responses.length
+                  ? responses
+                      .map((r, ri) => {
+                        const st = respStats[ri];
+                        const ratioHigh = st.ratio !== null && st.ratio > 10;
+                        return `
+                          <tr>
+                            <td><span class="glass-badge badge-good mono">${escapeHtml(r.id)}</span></td>
+                            <td>
+                              <input
+                                type="text"
+                                class="glass-input sm"
+                                data-resp-field="name"
+                                data-resp-idx="${ri}"
+                                value="${escapeHtml(r.name)}"
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="text"
+                                class="glass-input sm"
+                                data-resp-field="units"
+                                data-resp-idx="${ri}"
+                                value="${escapeHtml(r.units || '')}"
+                                placeholder="—"
+                              />
+                            </td>
+                            <td class="num">${st.n} / ${activeRuns}</td>
+                            <td class="num">${formatNum(st.min, 4, { trimZeros: true })}</td>
+                            <td class="num">${formatNum(st.max, 4, { trimZeros: true })}</td>
+                            <td class="num">${formatNum(st.mean, 4, { trimZeros: true })}</td>
+                            <td class="num">
+                              ${
+                                st.ratio !== null
+                                  ? `<span class="${ratioHigh ? 'glass-badge badge-warn' : ''}">${formatNum(st.ratio, 2)}</span>`
+                                  : '—'
+                              }
+                            </td>
+                            <td style="text-align:right;white-space:nowrap;">
+                              <button
+                                type="button"
+                                class="glass-btn glass-btn-sm"
+                                data-analyze-resp="${ri}"
+                              >
+                                ${escapeHtml(bi('Analyze', 'วิเคราะห์'))}
+                              </button>
+                              <button
+                                type="button"
+                                class="glass-btn glass-btn-sm glass-btn-danger"
+                                data-delete-resp="${ri}"
+                                ${responses.length <= 1 ? 'disabled' : ''}
+                                title="${escapeHtml(t('wizard.remove'))}"
+                              >
+                                ✕
+                              </button>
+                            </td>
+                          </tr>
+                        `;
+                      })
+                      .join('')
+                  : `<tr><td colspan="9" class="text-center text-muted p-4">${escapeHtml(t('common.noData'))}</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      ${
+        design.notes
+          ? `
+          <div class="glass-card p-3 flex justify-between gap-3" style="align-items:flex-start;">
+            <div>
+              <div class="form-label mb-2">${escapeHtml(t('nav.notes'))}</div>
+              <div class="text-xs text-muted" style="white-space:pre-wrap;">${escapeHtml(
+                design.notes.length > 360 ? `${design.notes.slice(0, 360)}…` : design.notes
+              )}</div>
+            </div>
+            <button type="button" class="glass-btn glass-btn-sm" data-nav="notes">
+              ${escapeHtml(bi('Edit Notes →', 'แก้ไขบันทึก →'))}
+            </button>
+          </div>
+        `
+          : ''
+      }
+    </div>
+  `;
+
+  // Navigation buttons
+  container.querySelectorAll('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-nav');
+      if (target === 'analysis') {
+        ctx.navigate?.('analysis', { responseIdx: 0 });
+      } else {
+        ctx.navigate?.(target);
+      }
+    });
+  });
+
+  // Design Name edit
+  container.querySelector('[data-summary-name="true"]')?.addEventListener('change', (e) => {
+    const val = e.target.value.trim();
+    if (!val) return;
+    pushUndoSnapshot(ctx.state.design);
+    ctx.updateDesign?.((d) => {
+      d.name = val;
+    });
+  });
+
+  // Factor definition edits
+  container.querySelectorAll('[data-factor-field]').forEach((input) => {
+    input.addEventListener('change', (e) => {
+      const field = input.getAttribute('data-factor-field');
+      const idx = Number(input.getAttribute('data-factor-idx'));
+      const current = ctx.state?.design?.factors?.[idx];
+      if (!current) return;
+
+      if (field === 'low' || field === 'high') {
+        const parsed = Number(e.target.value);
+        if (!Number.isFinite(parsed)) {
+          ctx.toast?.(bi('Value must be a finite number.', 'ค่าต้องเป็นตัวเลขที่ถูกต้อง'), 'error');
+          e.target.value = current[field];
+          return;
+        }
+        const nextLow = field === 'low' ? parsed : current.low;
+        const nextHigh = field === 'high' ? parsed : current.high;
+        if (nextLow >= nextHigh) {
+          ctx.toast?.(
+            bi('Low (-1) must be strictly less than High (+1).', 'ค่าต่ำสุด (-1) ต้องน้อยกว่าค่าสูงสุด (+1)'),
+            'error'
+          );
+          e.target.value = current[field];
+          return;
+        }
+        pushUndoSnapshot(ctx.state.design);
+        safeUpdateAndMaybeRerender(
+          container,
+          ctx,
+          (d) => {
+            d.factors[idx][field] = parsed;
+          },
+          null
+        );
+      } else if (field === 'levels') {
+        const levels = e.target.value
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const unique = Array.from(new Set(levels));
+        if (unique.length < 2) {
+          ctx.toast?.(
+            bi('Categoric factor requires at least 2 distinct levels.', 'ปัจจัยเชิงกลุ่มต้องมีอย่างน้อย 2 ระดับที่ไม่ซ้ำกัน'),
+            'error'
+          );
+          e.target.value = (current.levels || []).join(', ');
+          return;
+        }
+        pushUndoSnapshot(ctx.state.design);
+        safeUpdateAndMaybeRerender(
+          container,
+          ctx,
+          (d) => {
+            const oldLevels = d.factors[idx].levels || [];
+            d.factors[idx].levels = unique;
+            // Remap any row whose old level index was renamed
+            for (const row of d.rows || []) {
+              const curVal = String(row.factors[idx] ?? '');
+              if (!unique.includes(curVal)) {
+                const oldIdx = oldLevels.indexOf(curVal);
+                row.factors[idx] =
+                  oldIdx >= 0 && oldIdx < unique.length ? unique[oldIdx] : unique[0];
+              }
+            }
+          },
+          rerender
+        );
+      } else {
+        const strVal = e.target.value.trim();
+        if (field === 'name' && !strVal) {
+          e.target.value = current.name;
+          return;
+        }
+        pushUndoSnapshot(ctx.state.design);
+        safeUpdateAndMaybeRerender(
+          container,
+          ctx,
+          (d) => {
+            d.factors[idx][field] = strVal;
+          },
+          null
+        );
+      }
+    });
+  });
+
+  // Response definition edits
+  container.querySelectorAll('[data-resp-field]').forEach((input) => {
+    input.addEventListener('change', (e) => {
+      const field = input.getAttribute('data-resp-field');
+      const idx = Number(input.getAttribute('data-resp-idx'));
+      const current = ctx.state?.design?.responses?.[idx];
+      if (!current) return;
+      const val = e.target.value.trim();
+      if (field === 'name' && !val) {
+        e.target.value = current.name;
+        return;
+      }
+      pushUndoSnapshot(ctx.state.design);
+      safeUpdateAndMaybeRerender(
+        container,
+        ctx,
+        (d) => {
+          d.responses[idx][field] = val;
+        },
+        null
+      );
+    });
+  });
+
+  // Add Response
+  container.querySelector('[data-action="add-response"]')?.addEventListener('click', () => {
+    pushUndoSnapshot(ctx.state.design);
+    safeUpdateAndMaybeRerender(
+      container,
+      ctx,
+      (d) => {
+        const nextNum = (d.responses?.length || 0) + 1;
+        let id = `R${nextNum}`;
+        const existingIds = new Set((d.responses || []).map((r) => r.id));
+        let suffix = nextNum;
+        while (existingIds.has(id)) {
+          suffix += 1;
+          id = `R${suffix}`;
+        }
+        d.responses.push({
+          id,
+          name: `Response ${suffix}`,
+          units: '',
+        });
+        for (const row of d.rows || []) {
+          if (!Array.isArray(row.responses)) row.responses = [];
+          row.responses.push(null);
+        }
+      },
+      rerender
+    );
+    ctx.toast?.(bi('Added new response column.', 'เพิ่มคอลัมน์ผลตอบสนองใหม่แล้ว'), 'good');
+  });
+
+  // Analyze Response button
+  container.querySelectorAll('[data-analyze-resp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ri = Number(btn.getAttribute('data-analyze-resp'));
+      ctx.navigate?.('analysis', { responseIdx: ri });
+    });
+  });
+
+  // Delete Response
+  container.querySelectorAll('[data-delete-resp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ri = Number(btn.getAttribute('data-delete-resp'));
+      const resps = ctx.state?.design?.responses || [];
+      if (resps.length <= 1) return;
+      const removedName = resps[ri]?.name || `R${ri + 1}`;
+      pushUndoSnapshot(ctx.state.design);
+      safeUpdateAndMaybeRerender(
+        container,
+        ctx,
+        (d) => {
+          d.responses.splice(ri, 1);
+          for (const row of d.rows || []) {
+            if (Array.isArray(row.responses)) {
+              row.responses.splice(ri, 1);
+            }
+          }
+        },
+        rerender
+      );
+      ctx.toast?.(
+        bi(`Removed response "${removedName}".`, `ลบผลตอบสนอง "${removedName}" แล้ว`),
+        'info'
+      );
+    });
+  });
+
+  return () => {};
+}
+
+/* ==========================================================================
+   2. renderSheet(container, ctx) — Interactive Spreadsheet Design Sheet
+   ========================================================================== */
+
+export function renderSheet(container, ctx) {
+  const design = ctx.state?.design;
+  if (!design) {
+    renderEmptyDesignState(container, ctx);
+    return () => {};
+  }
+
+  syncUndoDesignTracking(design);
+  containerRenderGen.set(container, (containerRenderGen.get(container) || 0) + 1);
+
+  const rerender = () => renderSheet(container, ctx);
+
+  const factors = design.factors || [];
+  const responses = design.responses || [];
+  const rows = design.rows || [];
+  const ignoredCount = rows.filter((r) => r.ignored).length;
+  const activeCount = rows.length - ignoredCount;
+
+  // Detect current sort order for active button highlight
+  const isSortedByStd =
+    rows.length <= 1 ||
+    rows.every((r, i) => i === 0 || (rows[i - 1].std_order ?? 0) <= (r.std_order ?? 0));
+  const isSortedByRun =
+    rows.length > 1 &&
+    !isSortedByStd &&
+    rows.every((r, i) => i === 0 || (rows[i - 1].run_order ?? 0) <= (r.run_order ?? 0));
+
+  function commitStructuralEdit(mutator) {
+    pushUndoSnapshot(ctx.state.design);
+    safeUpdateAndMaybeRerender(container, ctx, mutator, rerender);
+  }
+
+  function commitInlineEdit(mutator) {
+    pushUndoSnapshot(ctx.state.design);
+    // Avoid blowing away keyboard focus on single-cell edits while syncing Undo count
+    const nextGen = (containerRenderGen.get(container) || 0) + 1;
+    containerRenderGen.set(container, nextGen);
+    ctx.updateDesign?.(mutator);
+    trackedDesignRef = ctx.state?.design || null;
+    updateInlineCounters();
+  }
+
+  function updateInlineCounters() {
+    const d = ctx.state?.design;
+    if (!d) return;
+    const total = d.rows?.length || 0;
+    const ign = (d.rows || []).filter((r) => r.ignored).length;
+    const act = total - ign;
+    const actEl = container.querySelector('[data-sheet-active-pill]');
+    const ignEl = container.querySelector('[data-sheet-ignored-pill]');
+    const undoBtn = container.querySelector('[data-action="undo"]');
+    const redoBtn = container.querySelector('[data-action="redo"]');
+    if (actEl) actEl.textContent = t('sheet.activeRuns', { active: act, total });
+    if (ignEl) {
+      ignEl.textContent = t('sheet.ignoredRuns', { count: ign });
+      ignEl.className = `glass-badge ${ign > 0 ? 'badge-warn' : 'badge-neutral'}`;
+    }
+    if (undoBtn) {
+      undoBtn.disabled = undoStack.length === 0;
+      const badge = undoBtn.querySelector('[data-undo-count]');
+      if (badge) badge.textContent = undoStack.length > 0 ? `(${undoStack.length})` : '';
+    }
+    if (redoBtn) {
+      redoBtn.disabled = redoStack.length === 0;
+    }
+  }
+
+  function applyUndo() {
+    if (!undoStack.length || !ctx.state?.design) return;
+    const prev = undoStack.pop();
+    redoStack.push(deepClone(ctx.state.design));
+    safeUpdateAndMaybeRerender(
+      container,
+      ctx,
+      (d) => {
+        Object.assign(d, prev);
+      },
+      rerender
+    );
+    ctx.toast?.(bi('Undid last sheet edit.', 'ย้อนกลับการแก้ไขล่าสุดแล้ว'), 'info');
+  }
+
+  function applyRedo() {
+    if (!redoStack.length || !ctx.state?.design) return;
+    const next = redoStack.pop();
+    undoStack.push(deepClone(ctx.state.design));
+    safeUpdateAndMaybeRerender(
+      container,
+      ctx,
+      (d) => {
+        Object.assign(d, next);
+      },
+      rerender
+    );
+    ctx.toast?.(bi('Redid sheet edit.', 'ทำซ้ำการแก้ไขแล้ว'), 'info');
+  }
+
+  function buildDesignTsv() {
+    const d = ctx.state?.design;
+    if (!d) return '';
+    const hdr = [
+      'Std',
+      'Run',
+      'Block',
+      'Point Type',
+      ...(d.factors || []).map((f) => (f.units ? `${f.id}:${f.name} (${f.units})` : `${f.id}:${f.name}`)),
+      ...(d.responses || []).map((r) => (r.units ? `${r.id}:${r.name} (${r.units})` : `${r.id}:${r.name}`)),
+      'Ignored',
+      'Note',
+    ];
+    const lines = [hdr.join('\t')];
+    for (const row of d.rows || []) {
+      const cols = [
+        row.std_order ?? '',
+        row.run_order ?? '',
+        row.block ?? 1,
+        row.point_type ?? 'Custom',
+        ...(d.factors || []).map((_, fi) => row.factors?.[fi] ?? ''),
+        ...(d.responses || []).map((_, ri) =>
+          row.responses?.[ri] === null || row.responses?.[ri] === undefined ? '' : row.responses[ri]
+        ),
+        row.ignored ? 'TRUE' : 'FALSE',
+        String(row.note || '').replace(/[\t\r\n]+/g, ' '),
+      ];
+      lines.push(cols.join('\t'));
+    }
+    return lines.join('\n');
+  }
+
+  // Ordered list of editable columns per row for multi-cell Excel TSV paste:
+  // [ { kind: 'factor', idx: 0 }, ..., { kind: 'response', idx: 0 }, ..., { kind: 'note', idx: 0 } ]
+  const editableCols = [
+    ...factors.map((_, fi) => ({ kind: 'factor', idx: fi })),
+    ...responses.map((_, ri) => ({ kind: 'response', idx: ri })),
+    { kind: 'note', idx: 0 },
+  ];
+
+  function applyTsvPaste(rawText, startRowIdx = 0, startColPos = factors.length) {
+    const clean = String(rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = clean.split('\n');
+    // Remove single trailing empty line added by Excel copy
+    while (lines.length > 1 && lines[lines.length - 1] === '') {
+      lines.pop();
+    }
+    if (!lines.length || (lines.length === 1 && lines[0] === '')) return 0;
+
+    const matrix = lines.map((line) => line.split('\t'));
+    let pastedCells = 0;
+    let invalidCells = 0;
+
+    commitStructuralEdit((d) => {
+      const fList = d.factors || [];
+      const rList = d.responses || [];
+      const maxCols = fList.length + rList.length + 1;
+
+      for (let rOff = 0; rOff < matrix.length; rOff++) {
+        const targetRowIdx = startRowIdx + rOff;
+        if (targetRowIdx >= d.rows.length) {
+          // If pasting from factor col 0, allow auto-appending new Custom rows;
+          // otherwise clamp to existing design rows to avoid bogus blank factors.
+          if (startColPos === 0 && matrix[rOff].length >= fList.length) {
+            const nextOrder = d.rows.length + 1;
+            d.rows.push({
+              std_order: nextOrder,
+              run_order: nextOrder,
+              block: 1,
+              point_type: 'Custom',
+              factors: fList.map((f) =>
+                isNumericFactor(f) ? 0.5 * (f.low + f.high) : f.levels?.[0] || ''
+              ),
+              responses: rList.map(() => null),
+              ignored: false,
+              note: '',
+            });
+          } else {
+            break;
+          }
+        }
+
+        const row = d.rows[targetRowIdx];
+        const rowCells = matrix[rOff];
+
+        for (let cOff = 0; cOff < rowCells.length; cOff++) {
+          const colPos = startColPos + cOff;
+          if (colPos >= maxCols) break;
+          const rawVal = rowCells[cOff];
+
+          if (colPos < fList.length) {
+            const fDef = fList[colPos];
+            if (isNumericFactor(fDef)) {
+              const parsed = parseNullableNumber(rawVal);
+              if (parsed.ok && parsed.value !== null) {
+                row.factors[colPos] = parsed.value;
+                pastedCells += 1;
+              } else if (String(rawVal).trim() !== '') {
+                invalidCells += 1;
+              }
+            } else {
+              const trimmed = String(rawVal || '').trim();
+              if (trimmed) {
+                const matched = (fDef.levels || []).find(
+                  (lv) => lv.toLowerCase() === trimmed.toLowerCase()
+                );
+                if (matched) {
+                  row.factors[colPos] = matched;
+                  pastedCells += 1;
+                } else {
+                  invalidCells += 1;
+                }
+              }
+            }
+          } else if (colPos < fList.length + rList.length) {
+            const respIdx = colPos - fList.length;
+            const parsed = parseNullableNumber(rawVal);
+            if (parsed.ok) {
+              row.responses[respIdx] = parsed.value;
+              pastedCells += 1;
+            } else {
+              invalidCells += 1;
+            }
+          } else {
+            row.note = String(rawVal || '').trim();
+            pastedCells += 1;
+          }
+        }
+      }
+    });
+
+    if (pastedCells > 0) {
+      const warnSuffix =
+        invalidCells > 0
+          ? bi(` (${invalidCells} skipped)`, ` (ข้าม ${invalidCells} ช่อง)`)
+          : '';
+      ctx.toast?.(
+        bi(
+          `Pasted ${pastedCells} cell(s) across ${Math.min(matrix.length, (ctx.state?.design?.rows?.length || 0) - startRowIdx)} row(s)${warnSuffix}.`,
+          `วางข้อมูล ${pastedCells} ช่องเรียบร้อยแล้ว${warnSuffix}`
+        ),
+        invalidCells > 0 ? 'warn' : 'good'
+      );
+    } else if (invalidCells > 0) {
+      ctx.toast?.(
+        bi('Pasted values did not match column data types.', 'ข้อมูลที่วางไม่ตรงกับชนิดข้อมูลของคอลัมน์'),
+        'warn'
+      );
+    }
+    return pastedCells;
+  }
+
+  function openPasteFallbackModal(startRowIdx = 0, startColPos = factors.length) {
+    document.querySelectorAll('.luminadoe-paste-modal').forEach((el) => el.remove());
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay luminadoe-paste-modal';
+    overlay.innerHTML = `
+      <div class="glass-modal modal-dialog modal-sm">
+        <div class="modal-header">
+          <h3 class="modal-title">${escapeHtml(bi('Paste from Excel (TSV)', 'วางข้อมูลจาก Excel (TSV)'))}</h3>
+          <button type="button" class="glass-btn glass-btn-ghost glass-btn-icon" data-close="true">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-field mb-3">
+            <label class="form-label">${escapeHtml(bi('Target Starting Column', 'คอลัมน์เริ่มต้นที่จะวาง'))}</label>
+            <select class="glass-select" data-paste-col="true">
+              ${editableCols
+                .map((c, pos) => {
+                  const label =
+                    c.kind === 'factor'
+                      ? `${factors[c.idx].id}: ${factors[c.idx].name}`
+                      : c.kind === 'response'
+                        ? `${responses[c.idx].id}: ${responses[c.idx].name}`
+                        : t('sheet.note');
+                  return `<option value="${pos}" ${pos === startColPos ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+                })
+                .join('')}
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(bi('Paste tab-separated cells below (Ctrl+V)', 'วางเซลล์จาก Excel ด้านล่าง (Ctrl+V)'))}</label>
+            <textarea class="glass-textarea mono" rows="7" data-paste-box="true" placeholder="76.5&#10;78.0&#10;77.0"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="glass-btn" data-close="true">${escapeHtml(t('common.cancel'))}</button>
+          <button type="button" class="glass-btn-primary" data-apply-paste="true">${escapeHtml(t('common.apply'))}</button>
+        </div>
+      </div>
+    `;
+    const close = () => overlay.remove();
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) close();
+    });
+    overlay.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', close));
+    overlay.querySelector('[data-apply-paste]')?.addEventListener('click', () => {
+      const txt = overlay.querySelector('[data-paste-box]')?.value || '';
+      const colPos = Number(overlay.querySelector('[data-paste-col]')?.value ?? startColPos);
+      close();
+      applyTsvPaste(txt, startRowIdx, colPos);
+    });
+    document.body.appendChild(overlay);
+    overlay.querySelector('[data-paste-box]')?.focus();
+  }
+
+  let exportMenuOpen = false;
+
+  container.innerHTML = `
+    <div class="stage-content">
+      <div class="view-header">
+        <div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <h1 class="view-title">${escapeHtml(t('sheet.title'))}</h1>
+            <span class="glass-badge badge-primary">${escapeHtml(design.name || '')}</span>
+          </div>
+          <p class="view-subtitle">${escapeHtml(t('sheet.subtitle'))}</p>
+        </div>
+        <div class="view-actions">
+          <span class="glass-badge badge-good" data-sheet-active-pill>
+            ${escapeHtml(t('sheet.activeRuns', { active: activeCount, total: rows.length }))}
+          </span>
+          <span class="glass-badge ${ignoredCount > 0 ? 'badge-warn' : 'badge-neutral'}" data-sheet-ignored-pill>
+            ${escapeHtml(t('sheet.ignoredRuns', { count: ignoredCount }))}
+          </span>
+        </div>
+      </div>
+
+      <!-- Main Spreadsheet Scientific Surface -->
+      <div class="scientific-surface">
+        <!-- Action Toolbar -->
+        <div class="table-toolbar">
+          <div class="flex items-center gap-2 flex-wrap">
+            <div class="glass-segmented" role="group" aria-label="Sort order">
+              <button type="button" class="glass-segmented-btn ${isSortedByStd ? 'active' : ''}" data-action="sort-std">
+                ${escapeHtml(t('sheet.sortByStd'))}
+              </button>
+              <button type="button" class="glass-segmented-btn ${isSortedByRun ? 'active' : ''}" data-action="sort-run">
+                ${escapeHtml(t('sheet.sortByRun'))}
+              </button>
+            </div>
+
+            <button type="button" class="glass-btn glass-btn-sm glass-btn-success" data-action="add-row">
+              ${escapeHtml(t('sheet.addRow'))}
+            </button>
+
+            <button type="button" class="glass-btn glass-btn-sm" data-action="undo" ${undoStack.length ? '' : 'disabled'} title="Ctrl+Z">
+              <span>↩</span>
+              <span>${escapeHtml(bi('Undo', 'เลิกทำ'))}</span>
+              <span class="text-xs text-muted" data-undo-count>${undoStack.length ? `(${undoStack.length})` : ''}</span>
+            </button>
+
+            <button type="button" class="glass-btn glass-btn-sm" data-action="redo" ${redoStack.length ? '' : 'disabled'} title="Ctrl+Y">
+              <span>↪</span>
+              <span>${escapeHtml(bi('Redo', 'ทำซ้ำ'))}</span>
+            </button>
+          </div>
+
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" class="glass-btn glass-btn-sm" data-action="paste-excel" title="Ctrl+V">
+              <span>📋</span>
+              <span>${escapeHtml(bi('Paste from Excel (Ctrl+V)', 'วางจาก Excel (Ctrl+V)'))}</span>
+            </button>
+
+            <button type="button" class="glass-btn glass-btn-sm" data-action="copy-tsv">
+              <span>📄</span>
+              <span>${escapeHtml(bi('Copy Table (TSV)', 'คัดลอกตาราง (TSV)'))}</span>
+            </button>
+
+            <button type="button" class="glass-btn glass-btn-sm" data-action="import-file">
+              <span>📥</span>
+              <span>${escapeHtml(bi('Import (.doex/.csv/.xlsx/.dxpx)', 'นำเข้าไฟล์'))}</span>
+            </button>
+
+            <div style="position:relative;">
+              <button type="button" class="glass-btn glass-btn-sm" data-action="toggle-export">
+                <span>📤</span>
+                <span>${escapeHtml(t('ribbon.export'))} ▾</span>
+              </button>
+              <div
+                class="glass-popover"
+                data-export-menu="true"
+                style="display:none;position:absolute;right:0;top:calc(100% + 6px);min-width:210px;padding:6px;z-index:var(--z-popover);flex-direction:column;gap:3px;"
+              >
+                <button type="button" class="glass-nav-item" data-export="doex">💾 ${escapeHtml(t('ribbon.exportDoex'))}</button>
+                <button type="button" class="glass-nav-item" data-export="csv">📊 ${escapeHtml(t('ribbon.exportCsv'))}</button>
+                <button type="button" class="glass-nav-item" data-export="xlsx">📗 ${escapeHtml(t('ribbon.exportXlsx'))}</button>
+                <button type="button" class="glass-nav-item" data-export="docx">📘 ${escapeHtml(t('ribbon.exportDocx'))}</button>
+                <button type="button" class="glass-nav-item" data-export="html">🖨️ ${escapeHtml(t('ribbon.exportHtml'))}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Spreadsheet Grid -->
+        <div class="doe-grid-wrap">
+          <table class="doe-grid" data-doe-grid="true">
+            <thead>
+              <tr>
+                <th class="col-meta text-center" style="width:54px;">${escapeHtml(t('sheet.ignored'))}</th>
+                <th class="col-meta num" style="width:54px;">${escapeHtml(t('sheet.stdOrder'))}</th>
+                <th class="col-meta num" style="width:54px;">${escapeHtml(t('sheet.runOrder'))}</th>
+                <th class="col-meta num" style="width:66px;">${escapeHtml(t('sheet.block'))}</th>
+                <th class="col-meta" style="width:102px;">${escapeHtml(t('sheet.pointType'))}</th>
+                ${factors
+                  .map((f) => {
+                    const sub = isNumericFactor(f)
+                      ? `${f.units ? `${f.units} · ` : ''}[${formatNum(f.low, 3, { trimZeros: true })}, ${formatNum(f.high, 3, { trimZeros: true })}]`
+                      : `${f.units ? `${f.units} · ` : ''}${(f.levels || []).length} ${bi('lvls', 'ระดับ')}`;
+                    return `
+                      <th class="col-factor ${isNumericFactor(f) ? 'num' : ''}">
+                        <div><span class="mono">${escapeHtml(f.id)}:</span> ${escapeHtml(f.name)}</div>
+                        <span class="col-sub">${escapeHtml(sub)}</span>
+                      </th>
+                    `;
+                  })
+                  .join('')}
+                ${responses
+                  .map(
+                    (r) => `
+                      <th class="col-response num">
+                        <div><span class="mono">${escapeHtml(r.id)}:</span> ${escapeHtml(r.name)}</div>
+                        <span class="col-sub">${escapeHtml(r.units || bi('Response', 'ผลตอบสนอง'))}</span>
+                      </th>
+                    `
+                  )
+                  .join('')}
+                <th class="col-meta" style="min-width:130px;">${escapeHtml(t('sheet.note'))}</th>
+                <th class="col-meta text-center" style="width:46px;"></th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map((row, rIdx) => {
+                  const pt = row.point_type || 'Custom';
+                  const ptLabel = t(`sheet.pointType.${pt}`);
+                  const trClasses = [
+                    pointTypeRowClass(pt),
+                    row.ignored ? 'row-ignored' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ');
+
+                  const factorCells = factors
+                    .map((f, fIdx) => {
+                      const colPos = fIdx;
+                      const val = row.factors?.[fIdx];
+                      if (isNumericFactor(f)) {
+                        return `
+                          <td class="cell-editable">
+                            <input
+                              type="text"
+                              inputmode="decimal"
+                              class="cell-input num"
+                              data-grid-cell="true"
+                              data-row="${rIdx}"
+                              data-col-pos="${colPos}"
+                              data-cell-kind="factor"
+                              data-field-idx="${fIdx}"
+                              value="${escapeHtml(formatCellNum(val))}"
+                            />
+                          </td>
+                        `;
+                      }
+                      const levels = f.levels || [];
+                      return `
+                        <td class="cell-editable">
+                          <select
+                            class="cell-select"
+                            data-grid-cell="true"
+                            data-row="${rIdx}"
+                            data-col-pos="${colPos}"
+                            data-cell-kind="factor"
+                            data-field-idx="${fIdx}"
+                          >
+                            ${levels
+                              .map(
+                                (lv) =>
+                                  `<option value="${escapeHtml(lv)}" ${String(val) === String(lv) ? 'selected' : ''}>${escapeHtml(lv)}</option>`
+                              )
+                              .join('')}
+                          </select>
+                        </td>
+                      `;
+                    })
+                    .join('');
+
+                  const respCells = responses
+                    .map((r, respIdx) => {
+                      const colPos = factors.length + respIdx;
+                      const val = row.responses?.[respIdx];
+                      return `
+                        <td class="cell-editable">
+                          <input
+                            type="text"
+                            inputmode="decimal"
+                            class="cell-input num"
+                            placeholder="—"
+                            data-grid-cell="true"
+                            data-row="${rIdx}"
+                            data-col-pos="${colPos}"
+                            data-cell-kind="response"
+                            data-field-idx="${respIdx}"
+                            value="${escapeHtml(formatCellNum(val))}"
+                          />
+                        </td>
+                      `;
+                    })
+                    .join('');
+
+                  const noteColPos = factors.length + responses.length;
+
+                  return `
+                    <tr class="${trClasses}" data-row-idx="${rIdx}">
+                      <td class="text-center cell-ignore-toggle">
+                        <input
+                          type="checkbox"
+                          data-toggle-ignore="${rIdx}"
+                          ${row.ignored ? 'checked' : ''}
+                          title="${escapeHtml(t('sheet.ignored'))}"
+                        />
+                      </td>
+                      <td class="num text-muted">${escapeHtml(row.std_order ?? rIdx + 1)}</td>
+                      <td class="num">${escapeHtml(row.run_order ?? rIdx + 1)}</td>
+                      <td class="cell-editable">
+                        <input
+                          type="number"
+                          min="1"
+                          step="1"
+                          class="cell-input num"
+                          style="min-width:48px;"
+                          data-block-input="${rIdx}"
+                          value="${escapeHtml(row.block ?? 1)}"
+                        />
+                      </td>
+                      <td>
+                        <span class="glass-badge ${pointTypeBadgeClass(pt)}">${escapeHtml(ptLabel)}</span>
+                      </td>
+                      ${factorCells}
+                      ${respCells}
+                      <td class="cell-editable">
+                        <input
+                          type="text"
+                          class="cell-input"
+                          data-grid-cell="true"
+                          data-row="${rIdx}"
+                          data-col-pos="${noteColPos}"
+                          data-cell-kind="note"
+                          data-field-idx="0"
+                          value="${escapeHtml(row.note || '')}"
+                          placeholder=""
+                        />
+                      </td>
+                      <td class="text-center">
+                        <button
+                          type="button"
+                          class="glass-btn glass-btn-ghost glass-btn-sm glass-btn-icon"
+                          data-delete-row="${rIdx}"
+                          ${rows.length <= 1 ? 'disabled' : ''}
+                          title="${escapeHtml(t('sheet.deleteRow'))}"
+                        >✕</button>
+                      </td>
+                    </tr>
+                  `;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Bottom Hint Footer -->
+        <div class="chart-footer">
+          <span>💡 ${escapeHtml(t('sheet.pasteHint'))}</span>
+          <span class="text-xs">
+            ${escapeHtml(
+              bi(
+                'Excel tip: Focus any cell and press Ctrl+V to paste multi-row/multi-column TSV blocks directly.',
+                'เคล็ดลับ Excel: คลิกเซลล์เริ่มต้นแล้วกด Ctrl+V เพื่อวางข้อมูลหลายแถว/คอลัมน์จาก Excel ได้ทันที'
+              )
+            )}
+          </span>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Track last focused grid cell for Paste button convenience
+  let lastFocusedCell = { row: 0, colPos: factors.length };
+
+  const gridTable = container.querySelector('[data-doe-grid="true"]');
+
+  // Toolbar Actions
+  container.querySelector('[data-action="sort-std"]')?.addEventListener('click', () => {
+    commitStructuralEdit((d) => {
+      d.rows.sort((a, b) => (a.std_order ?? 0) - (b.std_order ?? 0));
+    });
+  });
+
+  container.querySelector('[data-action="sort-run"]')?.addEventListener('click', () => {
+    commitStructuralEdit((d) => {
+      d.rows.sort((a, b) => (a.run_order ?? 0) - (b.run_order ?? 0));
+    });
+  });
+
+  container.querySelector('[data-action="add-row"]')?.addEventListener('click', () => {
+    commitStructuralEdit((d) => {
+      const maxStd = d.rows.reduce((m, r) => Math.max(m, r.std_order || 0), 0);
+      const maxRun = d.rows.reduce((m, r) => Math.max(m, r.run_order || 0), 0);
+      d.rows.push({
+        std_order: maxStd + 1,
+        run_order: maxRun + 1,
+        block: 1,
+        point_type: 'Custom',
+        factors: (d.factors || []).map((f) =>
+          isNumericFactor(f) ? 0.5 * (f.low + f.high) : f.levels?.[0] || ''
+        ),
+        responses: (d.responses || []).map(() => null),
+        ignored: false,
+        note: '',
+      });
+    });
+    ctx.toast?.(bi('Added new custom run row.', 'เพิ่มแถวการทดลองใหม่แล้ว'), 'good');
+  });
+
+  container.querySelector('[data-action="undo"]')?.addEventListener('click', applyUndo);
+  container.querySelector('[data-action="redo"]')?.addEventListener('click', applyRedo);
+
+  container.querySelector('[data-action="copy-tsv"]')?.addEventListener('click', async () => {
+    try {
+      await copyText(buildDesignTsv());
+      ctx.toast?.(t('anova.copied'), 'good');
+    } catch (err) {
+      ctx.toast?.(err?.message || String(err), 'error');
+    }
+  });
+
+  container.querySelector('[data-action="paste-excel"]')?.addEventListener('click', async () => {
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text && text.trim()) {
+          applyTsvPaste(text, lastFocusedCell.row, lastFocusedCell.colPos);
+          return;
+        }
+      } catch {
+        // Browser permission blocked -> open fallback modal
+      }
+    }
+    openPasteFallbackModal(lastFocusedCell.row, lastFocusedCell.colPos);
+  });
+
+  container.querySelector('[data-action="import-file"]')?.addEventListener('click', () => {
+    openImportModal(ctx);
+  });
+
+  // Export dropdown toggle & outside-click close
+  const exportMenu = container.querySelector('[data-export-menu="true"]');
+  const exportToggleBtn = container.querySelector('[data-action="toggle-export"]');
+  const closeExportMenu = () => {
+    exportMenuOpen = false;
+    if (exportMenu) exportMenu.style.display = 'none';
+  };
+  exportToggleBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    exportMenuOpen = !exportMenuOpen;
+    if (exportMenu) exportMenu.style.display = exportMenuOpen ? 'flex' : 'none';
+  });
+  container.querySelectorAll('[data-export]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const fmt = btn.getAttribute('data-export');
+      closeExportMenu();
+      performExport(fmt, ctx);
+    });
+  });
+  const onDocClick = (e) => {
+    if (exportMenuOpen && exportMenu && !exportMenu.contains(e.target) && e.target !== exportToggleBtn) {
+      closeExportMenu();
+    }
+  };
+  document.addEventListener('click', onDocClick);
+
+  // Keyboard shortcut Ctrl+Z / Ctrl+Y for sheet undo/redo when not actively typing inside an input
+  const onWindowKeyDown = (e) => {
+    if (!container.isConnected) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      if (undoStack.length > 0) {
+        e.preventDefault();
+        applyUndo();
+      }
+    } else if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))
+    ) {
+      if (redoStack.length > 0) {
+        e.preventDefault();
+        applyRedo();
+      }
+    }
+  };
+  window.addEventListener('keydown', onWindowKeyDown);
+
+  // Ignore checkbox toggles
+  gridTable?.querySelectorAll('[data-toggle-ignore]').forEach((cb) => {
+    cb.addEventListener('change', (e) => {
+      const rIdx = Number(cb.getAttribute('data-toggle-ignore'));
+      const checked = e.target.checked;
+      const tr = cb.closest('tr');
+      if (tr) tr.classList.toggle('row-ignored', checked);
+      commitInlineEdit((d) => {
+        if (d.rows[rIdx]) d.rows[rIdx].ignored = checked;
+      });
+    });
+  });
+
+  // Block integer edits
+  gridTable?.querySelectorAll('[data-block-input]').forEach((inp) => {
+    inp.addEventListener('change', (e) => {
+      const rIdx = Number(inp.getAttribute('data-block-input'));
+      const val = Math.max(1, Math.round(Number(e.target.value) || 1));
+      e.target.value = String(val);
+      commitInlineEdit((d) => {
+        if (d.rows[rIdx]) d.rows[rIdx].block = val;
+      });
+    });
+  });
+
+  // Delete row buttons
+  gridTable?.querySelectorAll('[data-delete-row]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const rIdx = Number(btn.getAttribute('data-delete-row'));
+      if ((ctx.state?.design?.rows?.length || 0) <= 1) return;
+      commitStructuralEdit((d) => {
+        d.rows.splice(rIdx, 1);
+      });
+    });
+  });
+
+  // Grid cell focus tracking, editing, keyboard vertical navigation, and live multi-cell paste!
+  gridTable?.querySelectorAll('[data-grid-cell="true"]').forEach((el) => {
+    const rIdx = Number(el.getAttribute('data-row'));
+    const colPos = Number(el.getAttribute('data-col-pos'));
+    const cellKind = el.getAttribute('data-cell-kind');
+    const fieldIdx = Number(el.getAttribute('data-field-idx'));
+
+    el.addEventListener('focus', () => {
+      lastFocusedCell = { row: rIdx, colPos };
+    });
+
+    el.addEventListener('change', (e) => {
+      const raw = e.target.value;
+      if (cellKind === 'factor') {
+        const fDef = ctx.state?.design?.factors?.[fieldIdx];
+        if (!fDef) return;
+        if (isNumericFactor(fDef)) {
+          const parsed = parseNullableNumber(raw);
+          if (!parsed.ok || parsed.value === null) {
+            ctx.toast?.(bi('Factor value must be numeric.', 'ค่าปัจจัยต้องเป็นตัวเลข'), 'error');
+            e.target.value = formatCellNum(ctx.state.design.rows[rIdx]?.factors?.[fieldIdx]);
+            return;
+          }
+          commitInlineEdit((d) => {
+            if (d.rows[rIdx]) d.rows[rIdx].factors[fieldIdx] = parsed.value;
+          });
+        } else {
+          commitInlineEdit((d) => {
+            if (d.rows[rIdx]) d.rows[rIdx].factors[fieldIdx] = raw;
+          });
+        }
+      } else if (cellKind === 'response') {
+        const parsed = parseNullableNumber(raw);
+        if (!parsed.ok) {
+          ctx.toast?.(
+            bi('Response must be a finite number or blank.', 'ค่าผลตอบสนองต้องเป็นตัวเลขหรือปล่อยว่าง'),
+            'error'
+          );
+          e.target.value = formatCellNum(ctx.state.design.rows[rIdx]?.responses?.[fieldIdx]);
+          return;
+        }
+        commitInlineEdit((d) => {
+          if (d.rows[rIdx]) d.rows[rIdx].responses[fieldIdx] = parsed.value;
+        });
+      } else if (cellKind === 'note') {
+        commitInlineEdit((d) => {
+          if (d.rows[rIdx]) d.rows[rIdx].note = raw;
+        });
+      }
+    });
+
+    // Spreadsheet-style Enter / ArrowDown / ArrowUp vertical navigation
+    el.addEventListener('keydown', (e) => {
+      if (el.tagName === 'SELECT') return;
+      if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const delta = e.key === 'ArrowUp' ? -1 : 1;
+        const targetRow = rIdx + delta;
+        const nextInput = gridTable.querySelector(
+          `[data-grid-cell="true"][data-row="${targetRow}"][data-col-pos="${colPos}"]`
+        );
+        if (nextInput) {
+          e.preventDefault();
+          nextInput.focus();
+          if (typeof nextInput.select === 'function') nextInput.select();
+        }
+      }
+    });
+  });
+
+  // Live multi-cell Excel TSV paste directly inside the grid!
+  const onGridPaste = (e) => {
+    const target = e.target?.closest?.('[data-grid-cell="true"]');
+    if (!target) return;
+    const text = e.clipboardData?.getData('text/plain') || '';
+    if (!text) return;
+
+    // Intercept if multi-column (\t) or multi-row (\n); single scalar falls through to native input paste
+    const isMultiCell = text.includes('\t') || text.trim().includes('\n') || text.trim().includes('\r');
+    if (!isMultiCell) return;
+
+    e.preventDefault();
+    const startRow = Number(target.getAttribute('data-row')) || 0;
+    const startCol = Number(target.getAttribute('data-col-pos')) || 0;
+    applyTsvPaste(text, startRow, startCol);
+  };
+  gridTable?.addEventListener('paste', onGridPaste);
+
+  return () => {
+    document.removeEventListener('click', onDocClick);
+    window.removeEventListener('keydown', onWindowKeyDown);
+    gridTable?.removeEventListener('paste', onGridPaste);
+  };
+}
+
+/* ==========================================================================
+   3. renderNotes(container, ctx) — Study Notes & Experiment Log
+   ========================================================================== */
+
+export function renderNotes(container, ctx) {
+  const design = ctx.state?.design;
+  if (!design) {
+    renderEmptyDesignState(container, ctx);
+    return () => {};
+  }
+
+  containerRenderGen.set(container, (containerRenderGen.get(container) || 0) + 1);
+
+  const factors = design.factors || [];
+  const responses = design.responses || [];
+  const rows = design.rows || [];
+  const activeCount = rows.filter((r) => !r.ignored).length;
+
+  container.innerHTML = `
+    <div class="stage-content">
+      <div class="view-header">
+        <div>
+          <h1 class="view-title">${escapeHtml(t('notes.title'))}</h1>
+          <p class="view-subtitle">${escapeHtml(t('notes.subtitle'))}</p>
+        </div>
+        <div class="view-actions">
+          <button type="button" class="glass-btn glass-btn-sm" data-action="insert-ts">
+            <span>🕒</span>
+            <span>${escapeHtml(bi('+ Insert Timestamp', '+ แทรกเวลาปัจจุบัน'))}</span>
+          </button>
+          <button type="button" class="glass-btn glass-btn-sm" data-action="insert-meta">
+            <span>📋</span>
+            <span>${escapeHtml(bi('+ Insert Study Snapshot', '+ แทรกสรุปแผนการทดลอง'))}</span>
+          </button>
+          <button type="button" class="glass-btn glass-btn-sm" data-action="copy-notes">
+            <span>📄</span>
+            <span>${escapeHtml(bi('Copy Notes', 'คัดลอกบันทึก'))}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="split-pane">
+        <!-- Study Metadata Quick Card -->
+        <div class="scientific-surface">
+          <div class="scientific-surface-header">
+            <h3 class="scientific-surface-title">${escapeHtml(t('notes.designSummary'))}</h3>
+            <span class="glass-badge badge-primary">${escapeHtml(design.kind)}</span>
+          </div>
+          <div class="scientific-surface-body flex-col gap-3">
+            <div>
+              <div class="form-label">${escapeHtml(t('wizard.designName'))}</div>
+              <div style="font-weight:700;margin-top:2px;">${escapeHtml(design.name)}</div>
+            </div>
+            <div class="flex gap-2 flex-wrap">
+              <span class="glass-badge badge-good">${escapeHtml(t('sheet.activeRuns', { active: activeCount, total: rows.length }))}</span>
+              <span class="glass-badge badge-primary">${escapeHtml(t('app.factorsCount', { count: factors.length }))}</span>
+              <span class="glass-badge badge-violet">${escapeHtml(t('app.responsesCount', { count: responses.length }))}</span>
+            </div>
+
+            <div>
+              <div class="form-label mb-2">${escapeHtml(t('notes.factorSummary'))}</div>
+              <div class="flex-col gap-1 text-xs">
+                ${factors
+                  .map((f) => {
+                    const range = isNumericFactor(f)
+                      ? `[${formatNum(f.low, 3, { trimZeros: true })}, ${formatNum(f.high, 3, { trimZeros: true })}]`
+                      : `{${(f.levels || []).join(', ')}}`;
+                    return `<div class="flex justify-between gap-2"><span><strong>${escapeHtml(f.id)}</strong>: ${escapeHtml(f.name)}${f.units ? ` (${escapeHtml(f.units)})` : ''}</span><span class="mono text-muted">${escapeHtml(range)}</span></div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>
+
+            <div>
+              <div class="form-label mb-2">${escapeHtml(t('notes.responseSummary'))}</div>
+              <div class="flex-col gap-1 text-xs">
+                ${responses
+                  .map(
+                    (r) =>
+                      `<div class="flex justify-between gap-2"><span><strong>${escapeHtml(r.id)}</strong>: ${escapeHtml(r.name)}</span><span class="text-muted">${escapeHtml(r.units || '—')}</span></div>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Notes & Experiment Log Editor -->
+        <div class="glass-panel p-4 flex-col gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <label class="form-label" for="luminadoe-notes-editor">
+              ${escapeHtml(bi('Experiment Log & Protocol Notes', 'บันทึกการทดลองและข้อสังเกต'))}
+            </label>
+            <span class="text-xs text-muted mono" data-notes-counter>
+              ${(design.notes || '').length} ${escapeHtml(bi('chars', 'ตัวอักษร'))}
+            </span>
+          </div>
+          <textarea
+            id="luminadoe-notes-editor"
+            class="glass-textarea"
+            style="min-height:360px;line-height:1.65;font-family:var(--font-sans);"
+            placeholder="${escapeHtml(t('notes.placeholder'))}"
+          >${escapeHtml(design.notes || '')}</textarea>
+          <div class="flex items-center justify-between text-xs text-muted">
+            <span>${escapeHtml(bi('Changes are saved automatically to the active project (.doex).', 'บันทึกการเปลี่ยนแปลงอัตโนมัติในโปรเจกต์ปัจจุบัน (.doex)'))}</span>
+            <span class="glass-badge badge-good" data-notes-saved style="opacity:0;transition:opacity 200ms;">
+              ✓ ${escapeHtml(bi('Saved', 'บันทึกแล้ว'))}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const textarea = container.querySelector('#luminadoe-notes-editor');
+  const counterEl = container.querySelector('[data-notes-counter]');
+  const savedBadge = container.querySelector('[data-notes-saved]');
+  let savedTimer = null;
+
+  function syncNotesValue(nextText) {
+    if (counterEl) {
+      counterEl.textContent = `${nextText.length} ${bi('chars', 'ตัวอักษร')}`;
+    }
+    const nextGen = (containerRenderGen.get(container) || 0) + 1;
+    containerRenderGen.set(container, nextGen);
+    ctx.updateDesign?.((d) => {
+      d.notes = nextText;
+    });
+    if (savedBadge) {
+      savedBadge.style.opacity = '1';
+      clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => {
+        if (savedBadge.isConnected) savedBadge.style.opacity = '0';
+      }, 1600);
+    }
+  }
+
+  function insertAtCursor(snippet) {
+    if (!textarea) return;
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? textarea.value.length;
+    const before = textarea.value.slice(0, start);
+    const after = textarea.value.slice(end);
+    const prefix = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
+    const inserted = `${prefix}${snippet}`;
+    textarea.value = before + inserted + after;
+    const nextPos = start + inserted.length;
+    textarea.focus();
+    textarea.setSelectionRange(nextPos, nextPos);
+    syncNotesValue(textarea.value);
+  }
+
+  textarea?.addEventListener('input', (e) => {
+    syncNotesValue(e.target.value);
+  });
+
+  container.querySelector('[data-action="insert-ts"]')?.addEventListener('click', () => {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `[${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(
+      now.getHours()
+    )}:${pad(now.getMinutes())}] `;
+    insertAtCursor(stamp);
+  });
+
+  container.querySelector('[data-action="insert-meta"]')?.addEventListener('click', () => {
+    const d = ctx.state?.design;
+    if (!d) return;
+    const act = (d.rows || []).filter((r) => !r.ignored).length;
+    const fStr = (d.factors || [])
+      .map((f) =>
+        isNumericFactor(f)
+          ? `${f.id}=${f.name} [${f.low}, ${f.high}]${f.units ? ` ${f.units}` : ''}`
+          : `${f.id}=${f.name} {${(f.levels || []).join('/')}}`
+      )
+      .join('; ');
+    const rStr = (d.responses || [])
+      .map((r) => `${r.id}=${r.name}${r.units ? ` (${r.units})` : ''}`)
+      .join('; ');
+    const snap = `--- Study Snapshot (${d.name}) ---\nDesign: ${d.kind} | Runs: ${act}/${d.rows.length} active | Blocks: ${getDistinctBlockCount(d.rows)}\nFactors: ${fStr}\nResponses: ${rStr}\n`;
+    insertAtCursor(snap);
+  });
+
+  container.querySelector('[data-action="copy-notes"]')?.addEventListener('click', async () => {
+    try {
+      await copyText(textarea?.value || '');
+      ctx.toast?.(t('anova.copied'), 'good');
+    } catch (err) {
+      ctx.toast?.(err?.message || String(err), 'error');
+    }
+  });
+
+  return () => {
+    clearTimeout(savedTimer);
+  };
+}

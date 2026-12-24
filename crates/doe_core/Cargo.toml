@@ -1,0 +1,10 @@
+[package]
+name = "doe_core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust, zero-dependency statistical and DOE/ANOVA engine matching Design-Expert conventions."
+
+[dependencies]
+# Zero external dependencies for deterministic offline builds on Linux & Windows.

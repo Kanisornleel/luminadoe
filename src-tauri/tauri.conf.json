@@ -1,0 +1,81 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LuminaDOE",
+  "version": "0.1.0",
+  "identifier": "io.luminadoe.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "LuminaDOE — Native DOE & ANOVA Studio",
+        "width": 1440,
+        "height": 920,
+        "minWidth": 1024,
+        "minHeight": 700,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true,
+        "decorations": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; frame-src 'self' blob:; worker-src 'self' blob:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "publisher": "LuminaDOE Contributors",
+    "category": "Productivity",
+    "shortDescription": "Native DOE, ANOVA & Response Surface Methodology Studio",
+    "longDescription": "LuminaDOE is a fast, offline-first native statistical workbench for Design of Experiments (Factorial, Fractional Factorial, Plackett-Burman, Central Composite, Box-Behnken, General Factorial), Type III ANOVA, Diagnostics, Desirability Optimization, and Publication Reports.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["doex"],
+        "name": "LuminaDOE Project",
+        "description": "LuminaDOE Experiment Design & ANOVA Project",
+        "mimeType": "application/vnd.luminadoe.project+json",
+        "role": "Editor",
+        "rank": "Owner"
+      },
+      {
+        "ext": ["dxpx"],
+        "name": "Design-Expert Project",
+        "description": "Stat-Ease Design-Expert XML Project",
+        "mimeType": "application/vnd.statease.dxpx+xml",
+        "role": "Viewer",
+        "rank": "Alternate"
+      }
+    ],
+    "windows": {
+      "allowDowngrades": true,
+      "digestAlgorithm": "sha256",
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "startMenuFolder": "LuminaDOE",
+        "displayLanguageSelector": false
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
+  }
+}

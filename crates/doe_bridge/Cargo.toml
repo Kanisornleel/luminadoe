@@ -1,0 +1,10 @@
+[package]
+name = "doe_bridge"
+version = "0.1.0"
+edition = "2021"
+authors = ["LuminaDOE Contributors"]
+license = "MIT"
+description = "Pure-Rust, zero-dependency JSON IPC dispatcher and HTTP/1.1 local bridge server for LuminaDOE."
+
+[dependencies]
+doe_core = { path = "../doe_core" }

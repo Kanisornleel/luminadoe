@@ -1,0 +1,1898 @@
+/**
+ * LuminaDOE — Real-Optical Liquid Glass Desktop Shell & Application Controller
+ * Pure ES2022, zero external dependencies.
+ *
+ * Orchestrates:
+ *   - Real-Optical Liquid Glass Engine (Snell bevel refraction + Fresnel sheen)
+ *   - Unified shared application state & `ctx` contract for all views
+ *   - Top Glass Ribbon (New Design, Samples, Import, Export, Glass/Theme/Lang, Health)
+ *   - Left Navigation Tree (Design, Evaluation, Analysis per-response, Optimization, Post Analysis)
+ *   - Center Main Stage (with automatic view teardown & WebGL2 cleanup)
+ *   - Right Factors Tool Dock (always synced, collapsible)
+ *   - Bottom Status Bar (design stats, glass mode, Rust engine latency)
+ *   - Keyboard shortcuts (Ctrl+S -> .doex, Ctrl+Shift+D -> Light/Dark, Escape -> close modals)
+ */
+
+import api, {
+  downloadText,
+  downloadBase64,
+  fileToText,
+  fileToBase64,
+  getTransportMode,
+  isTauri,
+  takeLaunchFile,
+} from './api.js';
+import {
+  initOpticalGlass,
+  setTheme as applyOpticalTheme,
+  getTheme,
+  setGlassMode as applyOpticalGlassMode,
+  getGlassMode,
+} from './glass/optical.js';
+import { t, getLang, setLang as applyI18nLang, formatNum } from './i18n.js';
+
+import { renderWizard } from './views/wizard.js';
+import { renderSummary, renderSheet, renderNotes } from './views/sheet.js';
+import { renderFactorsTool } from './views/factorsTool.js';
+import { renderEvaluation } from './views/evaluation.js';
+import { renderAnalysis } from './views/analysis.js';
+import { renderNumericalOpt, renderGraphicalOpt } from './views/optimization.js';
+import { renderPointPrediction, renderConfirmation } from './views/postanalysis.js';
+
+/* ==========================================================================
+   Utilities & Factor/Term Defaults
+   ========================================================================== */
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function isNumericFactor(f) {
+  if (!f) return false;
+  if (f.type === 'Numeric') return true;
+  if (f.type === 'Categoric') return false;
+  if (f.kind && 'Numeric' in f.kind) return true;
+  return Number.isFinite(Number(f.low)) && Number.isFinite(Number(f.high));
+}
+
+function defaultHeldValues(table) {
+  return (table?.factors || []).map((f) => {
+    if (isNumericFactor(f)) {
+      const low = Number(f.low ?? f.kind?.Numeric?.low ?? -1);
+      const high = Number(f.high ?? f.kind?.Numeric?.high ?? 1);
+      return Number.isFinite(low) && Number.isFinite(high) ? 0.5 * (low + high) : 0;
+    }
+    const levels = f.levels ?? f.kind?.Categoric?.levels ?? [];
+    return levels[0] ?? '';
+  });
+}
+
+function reconcileHeldValues(table, prevHeld) {
+  const defaults = defaultHeldValues(table);
+  if (!Array.isArray(prevHeld) || prevHeld.length === 0) return defaults;
+  return (table?.factors || []).map((f, idx) => {
+    const prev = prevHeld[idx];
+    if (isNumericFactor(f)) {
+      const n = Number(prev);
+      return Number.isFinite(n) ? n : defaults[idx];
+    }
+    const levels = f.levels ?? f.kind?.Categoric?.levels ?? [];
+    if (typeof prev === 'string' && levels.includes(prev)) return prev;
+    return defaults[idx];
+  });
+}
+
+function generateLocalTerms(factors, order) {
+  const k = (factors || []).length;
+  const terms = [];
+  if (order === 'Mean' || k === 0) return terms;
+  // Main effects
+  for (let i = 0; i < k; i++) {
+    terms.push([[i, 1]]);
+  }
+  if (order === 'Linear') return terms;
+  // 2-factor interactions
+  for (let i = 0; i < k; i++) {
+    for (let j = i + 1; j < k; j++) {
+      terms.push([
+        [i, 1],
+        [j, 1],
+      ]);
+    }
+  }
+  if (order === '2FI') return terms;
+  // Pure quadratic terms (numeric factors only)
+  for (let i = 0; i < k; i++) {
+    if (isNumericFactor(factors[i])) {
+      terms.push([[i, 2]]);
+    }
+  }
+  return terms;
+}
+
+function detectSuggestedDefaultOrder(table) {
+  const kind = String(table?.kind || 'HistoricalData');
+  const factors = table?.factors || [];
+  const k = factors.length;
+  const numCount = factors.filter(isNumericFactor).length;
+  const activeRuns = (table?.rows || []).filter((r) => !r.ignored).length;
+
+  if (kind === 'CentralComposite' || kind === 'BoxBehnken') {
+    return numCount > 0 ? 'Quadratic' : '2FI';
+  }
+  if (kind === 'PlackettBurman') {
+    return 'Linear';
+  }
+  if (kind === 'TwoLevelFactorial') {
+    const n2fi = 1 + k + (k * (k - 1)) / 2;
+    return k >= 2 && activeRuns >= n2fi ? '2FI' : 'Linear';
+  }
+  if (kind === 'FractionalFactorial') {
+    const n2fi = 1 + k + (k * (k - 1)) / 2;
+    return k >= 2 && k <= 4 && activeRuns > n2fi ? '2FI' : 'Linear';
+  }
+  if (kind === 'GeneralFactorial') {
+    return k >= 2 && activeRuns >= 8 ? '2FI' : 'Linear';
+  }
+  // HistoricalData fallback before async fitSummary refinement
+  const nQuad = 1 + k + (k * (k - 1)) / 2 + numCount;
+  if (numCount >= 1 && activeRuns > nQuad + 1) return 'Quadratic';
+  const n2fi = 1 + k + (k * (k - 1)) / 2;
+  if (k >= 2 && activeRuns > n2fi) return '2FI';
+  return 'Linear';
+}
+
+function shouldIncludeCurvature(table) {
+  const kind = String(table?.kind || '');
+  if (kind !== 'TwoLevelFactorial' && kind !== 'FractionalFactorial') return false;
+  const hasCenter = (table?.rows || []).some((r) => !r.ignored && r.point_type === 'Center');
+  const hasNumeric = (table?.factors || []).some(isNumericFactor);
+  return hasCenter && hasNumeric;
+}
+
+function normalizeAnalysisConfig(cfg, respIdx, fallbackTerms, table) {
+  const base = cfg && typeof cfg === 'object' ? cfg : {};
+  return {
+    response_index: respIdx,
+    transform: base.transform && typeof base.transform === 'object' ? { ...base.transform } : { type: 'None' },
+    terms: Array.isArray(base.terms) ? base.terms : fallbackTerms,
+    include_blocks: base.include_blocks !== undefined ? Boolean(base.include_blocks) : true,
+    include_curvature:
+      base.include_curvature !== undefined
+        ? Boolean(base.include_curvature)
+        : shouldIncludeCurvature(table),
+    ss_type: base.ss_type || 'TypeIII',
+    alpha: Number.isFinite(Number(base.alpha)) && Number(base.alpha) > 0 && Number(base.alpha) < 1
+      ? Number(base.alpha)
+      : 0.05,
+  };
+}
+
+function normalizeNodeId(nodeId) {
+  const map = {
+    'point-prediction': 'pointPrediction',
+    point_prediction: 'pointPrediction',
+    overlay: 'graphical',
+    graphical_opt: 'graphical',
+    numerical_opt: 'numerical',
+    design_sheet: 'sheet',
+    'design-sheet': 'sheet',
+  };
+  return map[nodeId] || nodeId || 'sheet';
+}
+
+function normalizeOrderName(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'mean') return 'Mean';
+  if (s === 'linear') return 'Linear';
+  if (s === '2fi' || s === 'twofi' || s === 'two_fi') return '2FI';
+  if (s === 'quadratic') return 'Quadratic';
+  if (s === 'cubic') return 'Cubic';
+  return null;
+}
+
+function getActiveRunStats(design) {
+  if (!design) return { total: 0, active: 0, ignored: 0 };
+  const rows = design.rows || [];
+  let ignored = 0;
+  for (const r of rows) if (r.ignored) ignored++;
+  return { total: rows.length, active: rows.length - ignored, ignored };
+}
+
+/* ==========================================================================
+   Application State & Lifecycle Tracking
+   ========================================================================== */
+
+const state = {
+  design: null,
+  analyses: [],
+  anovaCache: {},
+  heldValues: [],
+  lastOptSolutions: [],
+  activeNode: 'analysis',
+  activeResponseIdx: 0,
+  activeAnalysisTab: 'anova',
+  theme: 'light',
+  glassMode: 'optical',
+  lang: getLang(),
+  health: null,
+  samples: [],
+  navCollapsed: false,
+  dockCollapsed: false,
+  activeAxisRoles: {},
+  activeAxes: null,
+  lastLatencyMs: null,
+  designVersion: 0,
+};
+
+const stageHeldListeners = new Set();
+const dockHeldListeners = new Set();
+
+let currentStageCleanup = null;
+let currentDockCleanup = null;
+let activePopover = null;
+let activeModalClose = null;
+
+// Shell DOM references (mounted once by mountShell())
+const dom = {
+  app: null,
+  workspace: null,
+  projectNameEl: null,
+  ribbonSamplesBtn: null,
+  ribbonExportBtn: null,
+  ribbonImportInput: null,
+  ribbonHealthPill: null,
+  ribbonGlassSeg: null,
+  ribbonThemeBtn: null,
+  ribbonLangSeg: null,
+  ribbonDockToggleBtn: null,
+  ribbonNavToggleBtn: null,
+  navScroll: null,
+  stageBody: null,
+  factorsDock: null,
+  statusLeft: null,
+  statusRight: null,
+  toastContainer: null,
+  modalRoot: null,
+};
+
+/* ==========================================================================
+   Toast & Modal Helpers
+   ========================================================================== */
+
+function toast(msg, kind = 'info') {
+  const host = dom.toastContainer || document.getElementById('toast-container');
+  if (!host) return;
+  const kindClass =
+    kind === 'good' || kind === 'success'
+      ? 'toast-good'
+      : kind === 'warn' || kind === 'warning'
+        ? 'toast-warn'
+        : kind === 'error' || kind === 'critical'
+          ? 'toast-error'
+          : 'toast-info';
+  const icon =
+    kindClass === 'toast-good'
+      ? '✓'
+      : kindClass === 'toast-warn'
+        ? '⚠'
+        : kindClass === 'toast-error'
+          ? '✖'
+          : 'ℹ';
+
+  const el = document.createElement('div');
+  el.className = `toast ${kindClass}`;
+  el.setAttribute('role', 'status');
+  el.innerHTML = `
+    <span style="font-weight:700;flex-shrink:0;">${icon}</span>
+    <span style="flex:1;min-width:0;word-break:break-word;">${escapeHtml(msg)}</span>
+  `;
+  el.style.cursor = 'pointer';
+
+  const dismiss = () => {
+    if (!el.isConnected) return;
+    el.style.opacity = '0';
+    el.style.transform = 'translateX(14px)';
+    el.style.transition = 'opacity 160ms ease, transform 160ms ease';
+    setTimeout(() => el.remove(), 170);
+  };
+  el.addEventListener('click', dismiss);
+  host.appendChild(el);
+  setTimeout(dismiss, kindClass === 'toast-error' ? 5600 : 3800);
+}
+
+function closePopover() {
+  if (activePopover) {
+    activePopover.remove();
+    activePopover = null;
+  }
+}
+
+function openPopover(anchorEl, contentEl) {
+  closePopover();
+  const pop = document.createElement('div');
+  pop.className = 'glass-popover';
+  pop.style.cssText =
+    'position:fixed;z-index:var(--z-popover);min-width:240px;max-width:380px;max-height:70vh;overflow-y:auto;padding:6px;';
+  pop.appendChild(contentEl);
+  document.body.appendChild(pop);
+
+  const rect = anchorEl.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  let left = rect.left;
+  if (left + popRect.width > window.innerWidth - 12) {
+    left = Math.max(12, window.innerWidth - popRect.width - 12);
+  }
+  const top = Math.min(window.innerHeight - popRect.height - 12, rect.bottom + 6);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${Math.max(8, top)}px`;
+
+  activePopover = pop;
+  return pop;
+}
+
+function closeModal() {
+  if (typeof activeModalClose === 'function') {
+    const fn = activeModalClose;
+    activeModalClose = null;
+    fn();
+  }
+  const root = dom.modalRoot || document.getElementById('modal-root');
+  if (root) root.innerHTML = '';
+}
+
+function openModal({ title, bodyEl, footerEl, size = '' }) {
+  closeModal();
+  const root = dom.modalRoot || document.getElementById('modal-root');
+  if (!root) return () => {};
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  const sizeClass = size === 'lg' ? 'modal-lg' : size === 'sm' ? 'modal-sm' : '';
+
+  overlay.innerHTML = `
+    <div class="glass-modal modal-dialog ${sizeClass}" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 class="modal-title">${escapeHtml(title)}</h2>
+        <button type="button" class="glass-btn glass-btn-ghost glass-btn-icon glass-btn-sm" data-modal-close aria-label="${escapeHtml(t('common.close'))}">✕</button>
+      </div>
+      <div class="modal-body"></div>
+      ${footerEl ? '<div class="modal-footer"></div>' : ''}
+    </div>
+  `;
+
+  overlay.querySelector('.modal-body').appendChild(bodyEl);
+  if (footerEl) {
+    overlay.querySelector('.modal-footer').appendChild(footerEl);
+  }
+
+  const doClose = () => {
+    overlay.remove();
+    activeModalClose = null;
+  };
+  overlay.addEventListener('click', (ev) => {
+    if (ev.target === overlay || ev.target.closest('[data-modal-close]')) {
+      doClose();
+    }
+  });
+
+  root.appendChild(overlay);
+  activeModalClose = doClose;
+  return doClose;
+}
+
+/* ==========================================================================
+   Shared App Context (`ctx`) Implementation
+   ========================================================================== */
+
+function recordLatency(ms) {
+  if (Number.isFinite(ms)) {
+    state.lastLatencyMs = ms;
+    renderStatusBar();
+  }
+}
+
+function getAnalysisConfig(respIdx) {
+  const idx = Math.max(0, Number(respIdx) || 0);
+  const design = state.design;
+  if (!design) return null;
+  if (!state.analyses[idx]) {
+    const order = detectSuggestedDefaultOrder(design);
+    const terms = generateLocalTerms(design.factors, order);
+    state.analyses[idx] = normalizeAnalysisConfig(null, idx, terms, design);
+  }
+  return state.analyses[idx];
+}
+
+function setAnalysisConfig(respIdx, cfg) {
+  const idx = Math.max(0, Number(respIdx) || 0);
+  const design = state.design;
+  if (!design) return;
+  const fallbackTerms = generateLocalTerms(design.factors, detectSuggestedDefaultOrder(design));
+  state.analyses[idx] = normalizeAnalysisConfig(cfg, idx, fallbackTerms, design);
+  delete state.anovaCache[idx];
+  renderNavTree();
+}
+
+async function setDesign(table, optionalAnalyses = null) {
+  if (!table || typeof table !== 'object') return;
+
+  state.designVersion += 1;
+  const myVersion = state.designVersion;
+
+  state.design = table;
+  state.heldValues = defaultHeldValues(table);
+  state.anovaCache = {};
+  state.lastOptSolutions = [];
+  state.activeAxisRoles = {};
+  state.activeAxes = null;
+
+  const responses = table.responses || [];
+  if (state.activeResponseIdx >= responses.length) {
+    state.activeResponseIdx = 0;
+  }
+
+  // Synchronously seed valid AnalysisConfigs so any immediate view render works without null gaps
+  const defaultOrder = detectSuggestedDefaultOrder(table);
+  const syncTerms = generateLocalTerms(table.factors || [], defaultOrder);
+  const optList = Array.isArray(optionalAnalyses) ? optionalAnalyses : [];
+
+  state.analyses = responses.map((_, rIdx) => {
+    const matched = optList.find((c) => c && Number(c.response_index) === rIdx) || optList[rIdx] || null;
+    return normalizeAnalysisConfig(matched, rIdx, syncTerms, table);
+  });
+
+  // Immediately refresh chrome & Factors Tool Dock
+  renderProjectTitle();
+  renderNavTree();
+  renderDock();
+  renderStatusBar();
+
+  // If caller did not provide explicit analyses, verify terms with Rust backend
+  if (optList.length === 0 && (table.factors || []).length > 0 && responses.length > 0) {
+    try {
+      const t0 = performance.now();
+      const gen = await api.generateTerms(table.factors, defaultOrder);
+      recordLatency(performance.now() - t0);
+      if (state.designVersion !== myVersion) return;
+
+      const rustTerms = Array.isArray(gen?.terms) ? gen.terms : syncTerms;
+      state.analyses = responses.map((_, rIdx) =>
+        normalizeAnalysisConfig(
+          { ...state.analyses[rIdx], terms: rustTerms },
+          rIdx,
+          rustTerms,
+          table
+        )
+      );
+
+      // For HistoricalData with measurements, optionally refine each response via api.fitSummary
+      if (table.kind === 'HistoricalData') {
+        const summaries = await Promise.allSettled(
+          responses.map((_, rIdx) =>
+            api.fitSummary({
+              table,
+              response_index: rIdx,
+              transform: { type: 'None' },
+              include_blocks: true,
+            })
+          )
+        );
+        if (state.designVersion !== myVersion) return;
+
+        for (let rIdx = 0; rIdx < summaries.length; rIdx++) {
+          const item = summaries[rIdx];
+          if (item.status !== 'fulfilled') continue;
+          const sug = normalizeOrderName(item.value?.suggested_order);
+          if (sug && sug !== defaultOrder) {
+            try {
+              const g2 = await api.generateTerms(table.factors, sug);
+              if (state.designVersion !== myVersion) return;
+              if (Array.isArray(g2?.terms)) {
+                state.analyses[rIdx] = normalizeAnalysisConfig(
+                  { ...state.analyses[rIdx], terms: g2.terms },
+                  rIdx,
+                  g2.terms,
+                  table
+                );
+              }
+            } catch {
+              // keep default terms
+            }
+          }
+        }
+      }
+    } catch {
+      // Keep synchronously constructed terms if backend is temporarily unreachable
+    }
+  }
+}
+
+function updateDesign(mutatorFn) {
+  if (!state.design || typeof mutatorFn !== 'function') return;
+  const maybeNext = mutatorFn(state.design);
+  if (maybeNext && typeof maybeNext === 'object') {
+    state.design = maybeNext;
+  }
+
+  state.heldValues = reconcileHeldValues(state.design, state.heldValues);
+  state.anovaCache = {};
+  state.lastOptSolutions = [];
+
+  const responses = state.design.responses || [];
+  const defaultOrder = detectSuggestedDefaultOrder(state.design);
+  const fallbackTerms = generateLocalTerms(state.design.factors || [], defaultOrder);
+
+  state.analyses = responses.map((_, rIdx) =>
+    normalizeAnalysisConfig(state.analyses[rIdx], rIdx, fallbackTerms, state.design)
+  );
+  if (state.activeResponseIdx >= responses.length) {
+    state.activeResponseIdx = Math.max(0, responses.length - 1);
+  }
+
+  renderProjectTitle();
+  renderNavTree();
+  renderDock();
+  renderStatusBar();
+}
+
+function setHeldValues(vals) {
+  if (!Array.isArray(vals)) return;
+  state.heldValues = [...vals];
+
+  for (const fn of stageHeldListeners) {
+    try {
+      fn(state.heldValues);
+    } catch (err) {
+      console.error('[main] stage heldValues listener error:', err);
+    }
+  }
+  for (const fn of dockHeldListeners) {
+    try {
+      fn(state.heldValues);
+    } catch (err) {
+      console.error('[main] dock heldValues listener error:', err);
+    }
+  }
+
+  // Fallback sync if factorsTool did not attach its own listener and user isn't actively dragging inside dock
+  if (dockHeldListeners.size === 0 && dom.factorsDock) {
+    const activeInDock = dom.factorsDock.contains(document.activeElement);
+    if (!activeInDock) {
+      renderDock();
+    }
+  }
+}
+
+function setLastOptSolutions(sols) {
+  state.lastOptSolutions = Array.isArray(sols) ? sols : [];
+  renderNavTree();
+  window.dispatchEvent(
+    new CustomEvent('luminadoe:opt-solutions', { detail: { solutions: state.lastOptSolutions } })
+  );
+  if (dom.factorsDock && !dom.factorsDock.contains(document.activeElement) && dockHeldListeners.size === 0) {
+    renderDock();
+  }
+}
+
+function setAxisRoles(roles) {
+  state.activeAxisRoles = roles && typeof roles === 'object' ? { ...roles } : {};
+  let axes = null;
+  if (roles && typeof roles === 'object') {
+    const next = {};
+    if (roles.x !== undefined) next.x = roles.x;
+    if (roles.y !== undefined) next.y = roles.y;
+    if (roles.z !== undefined) next.z = roles.z;
+    for (const [k, v] of Object.entries(roles)) {
+      const idx = Number(k);
+      if (!Number.isInteger(idx)) continue;
+      if (v === 'X') next.x = idx;
+      else if (v === 'Y') next.y = idx;
+      else if (v === 'Z') next.z = idx;
+    }
+    if (Object.keys(next).length > 0) axes = next;
+  }
+  state.activeAxes = axes;
+  window.dispatchEvent(new CustomEvent('luminadoe:axes-change', { detail: { axes } }));
+}
+
+function teardownStageView() {
+  if (typeof currentStageCleanup === 'function') {
+    try {
+      currentStageCleanup();
+    } catch (err) {
+      console.error('[main] view cleanup error:', err);
+    }
+    currentStageCleanup = null;
+  }
+  stageHeldListeners.clear();
+  state.activeAxisRoles = {};
+  state.activeAxes = null;
+  window.dispatchEvent(new CustomEvent('luminadoe:axes-change', { detail: { axes: null } }));
+}
+
+function createStageCtx() {
+  return {
+    state,
+    setDesign,
+    updateDesign,
+    getAnalysisConfig,
+    setAnalysisConfig,
+    setHeldValues,
+    onHeldValuesChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      stageHeldListeners.add(fn);
+      return () => stageHeldListeners.delete(fn);
+    },
+    setLastOptSolutions,
+    setAxisRoles,
+    navigate,
+    toast,
+    refreshAll,
+    recordLatency,
+  };
+}
+
+function createDockCtx() {
+  return {
+    state,
+    setDesign,
+    updateDesign,
+    getAnalysisConfig,
+    setAnalysisConfig,
+    setHeldValues,
+    onHeldValuesChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      dockHeldListeners.add(fn);
+      return () => dockHeldListeners.delete(fn);
+    },
+    setLastOptSolutions,
+    setAxisRoles,
+    navigate,
+    toast,
+    refreshAll,
+    recordLatency,
+  };
+}
+
+function navigate(nodeId, opts = {}) {
+  const normalized = normalizeNodeId(nodeId);
+  state.activeNode = normalized;
+
+  if (opts && typeof opts === 'object') {
+    if (opts.responseIdx !== undefined && opts.responseIdx !== null) {
+      const rIdx = Number(opts.responseIdx);
+      const maxR = Math.max(0, (state.design?.responses?.length || 1) - 1);
+      if (Number.isFinite(rIdx)) {
+        state.activeResponseIdx = Math.max(0, Math.min(maxR, rIdx));
+      }
+    }
+    if (typeof opts.analysisTab === 'string') {
+      state.activeAnalysisTab = opts.analysisTab;
+    } else if (typeof opts.tab === 'string') {
+      state.activeAnalysisTab = opts.tab;
+    }
+  }
+
+  closePopover();
+  renderNavTree();
+  renderActiveStage();
+  renderStatusBar();
+}
+
+function renderActiveStage() {
+  if (!dom.stageBody) return;
+  teardownStageView();
+  dom.stageBody.innerHTML = '';
+  dom.stageBody.scrollTop = 0;
+
+  const ctx = createStageCtx();
+  let cleanup = null;
+
+  try {
+    switch (state.activeNode) {
+      case 'wizard':
+        cleanup = renderWizard(dom.stageBody, ctx);
+        break;
+      case 'summary':
+        cleanup = renderSummary(dom.stageBody, ctx);
+        break;
+      case 'sheet':
+        cleanup = renderSheet(dom.stageBody, ctx);
+        break;
+      case 'notes':
+        cleanup = renderNotes(dom.stageBody, ctx);
+        break;
+      case 'evaluation':
+        cleanup = renderEvaluation(dom.stageBody, ctx);
+        break;
+      case 'analysis':
+        cleanup = renderAnalysis(dom.stageBody, ctx);
+        break;
+      case 'numerical':
+        cleanup = renderNumericalOpt(dom.stageBody, ctx);
+        break;
+      case 'graphical':
+        cleanup = renderGraphicalOpt(dom.stageBody, ctx);
+        break;
+      case 'pointPrediction':
+        cleanup = renderPointPrediction(dom.stageBody, ctx);
+        break;
+      case 'confirmation':
+        cleanup = renderConfirmation(dom.stageBody, ctx);
+        break;
+      default:
+        cleanup = renderSheet(dom.stageBody, ctx);
+        break;
+    }
+  } catch (err) {
+    console.error('[main] failed to render view:', state.activeNode, err);
+    dom.stageBody.innerHTML = `
+      <div class="stage-content">
+        <div class="alert-critical">
+          <span class="alert-icon">✖</span>
+          <div class="alert-content">
+            <div class="alert-title">View Render Error (${escapeHtml(state.activeNode)})</div>
+            <div class="alert-body">${escapeHtml(err?.message || String(err))}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (typeof cleanup === 'function') {
+    currentStageCleanup = cleanup;
+  }
+}
+
+function renderDock() {
+  if (!dom.factorsDock) return;
+  if (typeof currentDockCleanup === 'function') {
+    try {
+      currentDockCleanup();
+    } catch {
+      // ignore
+    }
+    currentDockCleanup = null;
+  }
+  dockHeldListeners.clear();
+  dom.factorsDock.innerHTML = '';
+
+  try {
+    const cleanup = renderFactorsTool(dom.factorsDock, createDockCtx());
+    if (typeof cleanup === 'function') {
+      currentDockCleanup = cleanup;
+    }
+  } catch (err) {
+    console.error('[main] failed to render Factors Tool dock:', err);
+  }
+}
+
+function refreshAll() {
+  renderRibbonLabels();
+  renderProjectTitle();
+  renderHealthPill();
+  renderNavTree();
+  renderDock();
+  renderActiveStage();
+  renderStatusBar();
+}
+
+/* ==========================================================================
+   Import & Export Pipelines (Top Ribbon)
+   ========================================================================== */
+
+function getAllAnalysesForExport() {
+  if (!state.design) return [];
+  return (state.design.responses || []).map((_, rIdx) => getAnalysisConfig(rIdx)).filter(Boolean);
+}
+
+async function handleExport(format) {
+  if (!state.design) {
+    toast(t('app.noDesign'), 'warn');
+    return;
+  }
+  closePopover();
+
+  const analyses = getAllAnalysesForExport();
+  const lang = state.lang || 'en';
+  const t0 = performance.now();
+
+  try {
+    if (format === 'xlsx' || format === 'docx') {
+      const out = await api.exportBinaryBase64({
+        format,
+        table: state.design,
+        analyses,
+        lang,
+      });
+      recordLatency(performance.now() - t0);
+      const res = await downloadBase64(out.filename, out.base64, out.mime);
+      if (res && res.cancelled) return;
+      toast(res?.path && isTauri() ? `Saved: ${res.path}` : `Exported ${out.filename}`, 'good');
+      return;
+    }
+
+    const out = await api.exportText({
+      format,
+      table: state.design,
+      analyses,
+      lang,
+    });
+    recordLatency(performance.now() - t0);
+
+    if (format === 'html_report') {
+      const res = await downloadText(out.filename, out.content, out.mime);
+      if (res && res.cancelled) return;
+      if (!isTauri()) {
+        try {
+          const blob = new Blob([out.content], { type: 'text/html;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          window.open(url, '_blank', 'noopener');
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        } catch {
+          // Download already triggered above
+        }
+      }
+      toast(
+        res?.path && isTauri()
+          ? `Saved report: ${res.path}`
+          : `Generated printable report ${out.filename}`,
+        'good'
+      );
+      return;
+    }
+
+    const res = await downloadText(out.filename, out.content, out.mime);
+    if (res && res.cancelled) return;
+    toast(res?.path && isTauri() ? `Saved: ${res.path}` : `Exported ${out.filename}`, 'good');
+  } catch (err) {
+    toast(err?.message || `Export (${format}) failed`, 'error');
+  }
+}
+
+function parseDelimitedPreview(text, delim) {
+  const lines = String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .filter((ln) => ln.trim().length > 0)
+    .slice(0, 8);
+  return lines.map((ln) => ln.split(delim).map((c) => c.trim().replace(/^"|"$/g, '')));
+}
+
+function detectDelimiterSimple(text) {
+  const first = String(text || '').split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+  const tabs = (first.match(/\t/g) || []).length;
+  const semis = (first.match(/;/g) || []).length;
+  const commas = (first.match(/,/g) || []).length;
+  if (tabs >= commas && tabs >= semis && tabs > 0) return '\t';
+  if (semis > commas) return ';';
+  return ',';
+}
+
+function openDelimitedImportModal({ fileName, formatHint, textContent, base64Content, initialHeaders, initialPreviewRows }) {
+  const stem = fileName.replace(/\.[^.]+$/, '') || 'Imported Design';
+  const isXlsx = formatHint === 'xlsx';
+  const delim = isXlsx ? ',' : formatHint === 'tsv' ? '\t' : detectDelimiterSimple(textContent);
+  const parsed = isXlsx ? null : parseDelimitedPreview(textContent, delim);
+  const headers = isXlsx ? initialHeaders || [] : parsed?.[0] || [];
+  const previewRows = isXlsx ? (initialPreviewRows || []).slice(0, 6) : (parsed || []).slice(1, 7);
+
+  const looksLikeExportedCsv =
+    !isXlsx &&
+    headers.length >= 5 &&
+    headers[0]?.toLowerCase() === 'std' &&
+    headers[1]?.toLowerCase() === 'run' &&
+    headers[2]?.toLowerCase() === 'block';
+
+  // Default: last column is response
+  const selectedRespCols = new Set();
+  if (headers.length >= 2) {
+    selectedRespCols.add(headers.length - 1);
+  }
+
+  let useExportedCsvMode = looksLikeExportedCsv;
+  let exportedNumResponses = 1;
+
+  const body = document.createElement('div');
+  body.className = 'flex-col gap-3';
+
+  const renderBody = () => {
+    const colChecks = headers
+      .map((h, i) => {
+        const checked = selectedRespCols.has(i);
+        return `
+          <label class="term-chip ${checked ? 'selected' : ''}" style="cursor:pointer;">
+            <input type="checkbox" data-col-idx="${i}" ${checked ? 'checked' : ''} style="margin:0;" />
+            <span>${escapeHtml(h || `Col ${i + 1}`)}</span>
+          </label>
+        `;
+      })
+      .join('');
+
+    const headCells = headers
+      .map(
+        (h, i) =>
+          `<th class="${selectedRespCols.has(i) ? 'col-response' : 'col-factor'}">${escapeHtml(h || `Col ${i + 1}`)}</th>`
+      )
+      .join('');
+
+    const rowMarkup = previewRows
+      .map(
+        (r) =>
+          `<tr>${headers.map((_, i) => `<td>${escapeHtml(r[i] ?? '')}</td>`).join('')}</tr>`
+      )
+      .join('');
+
+    body.innerHTML = `
+      <div class="form-grid" style="grid-template-columns:1fr auto;">
+        <div class="form-field">
+          <label class="form-label">${escapeHtml(t('wizard.designName'))}</label>
+          <input type="text" id="imp-design-name" class="glass-input sm" value="${escapeHtml(stem)}" />
+        </div>
+        ${
+          !isXlsx
+            ? `
+              <div class="form-field" style="justify-content:flex-end;">
+                <label class="flex items-center gap-2 text-xs" style="cursor:pointer;padding-bottom:6px;">
+                  <input type="checkbox" id="imp-exported-mode" ${useExportedCsvMode ? 'checked' : ''} />
+                  <span>LuminaDOE Exported CSV (Std/Run/Block/PointType)</span>
+                </label>
+              </div>
+            `
+            : ''
+        }
+      </div>
+
+      ${
+        useExportedCsvMode
+          ? `
+            <div class="form-field" style="max-width:260px;">
+              <label class="form-label">${escapeHtml(t('import.responseCols'))}</label>
+              <input type="number" id="imp-exported-nresp" class="glass-input sm num" min="1" max="${Math.max(1, headers.length - 4)}" value="${exportedNumResponses}" />
+            </div>
+          `
+          : `
+            <div class="flex-col gap-2">
+              <span class="form-label">Select Response Column(s) (unchecked columns become Factors):</span>
+              <div class="term-checklist" id="imp-col-checks">${colChecks}</div>
+            </div>
+          `
+      }
+
+      <div class="scientific-surface">
+        <div class="scientific-surface-header">
+          <span class="scientific-surface-title">Preview (${previewRows.length} sample rows)</span>
+        </div>
+        <div class="stat-table-wrap">
+          <table class="doe-grid">
+            <thead><tr>${headCells}</tr></thead>
+            <tbody>${rowMarkup}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    body.querySelector('#imp-exported-mode')?.addEventListener('change', (e) => {
+      useExportedCsvMode = e.target.checked;
+      renderBody();
+    });
+    body.querySelector('#imp-exported-nresp')?.addEventListener('change', (e) => {
+      exportedNumResponses = Math.max(1, Number(e.target.value) || 1);
+    });
+    body.querySelectorAll('[data-col-idx]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const idx = Number(chk.dataset.colIdx);
+        if (chk.checked) selectedRespCols.add(idx);
+        else selectedRespCols.delete(idx);
+        renderBody();
+      });
+    });
+  };
+  renderBody();
+
+  const footer = document.createElement('div');
+  footer.className = 'flex items-center gap-2';
+  footer.innerHTML = `
+    <button type="button" class="glass-btn" data-modal-close>${escapeHtml(t('common.cancel'))}</button>
+    <button type="button" class="glass-btn-primary" id="imp-confirm-btn">${escapeHtml(t('import.action'))}</button>
+  `;
+
+  const close = openModal({
+    title: `${t('import.title')} — ${fileName}`,
+    bodyEl: body,
+    footerEl: footer,
+    size: 'lg',
+  });
+
+  footer.querySelector('#imp-confirm-btn').addEventListener('click', async () => {
+    const designName = body.querySelector('#imp-design-name')?.value?.trim() || stem;
+    const respCols = [...selectedRespCols].sort((a, b) => a - b);
+    const btn = footer.querySelector('#imp-confirm-btn');
+    btn.disabled = true;
+
+    try {
+      const t0 = performance.now();
+      let res;
+      if (isXlsx) {
+        res = await api.importXlsxBase64({
+          base64: base64Content,
+          name: designName,
+          response_cols: respCols.length > 0 ? respCols : null,
+        });
+      } else if (useExportedCsvMode) {
+        res = await api.importText({
+          format: 'exported_csv',
+          content: textContent,
+          name: designName,
+          num_responses: exportedNumResponses,
+        });
+      } else {
+        res = await api.importText({
+          format: formatHint === 'tsv' ? 'tsv' : 'csv',
+          content: textContent,
+          name: designName,
+          response_cols: respCols,
+          num_responses: Math.max(1, respCols.length),
+        });
+      }
+      recordLatency(performance.now() - t0);
+      await setDesign(res.design, res.analyses || []);
+      close();
+      navigate('sheet');
+      toast(`Imported "${res.design.name}" (${res.design.rows.length} runs).`, 'good');
+    } catch (err) {
+      toast(err?.message || 'Import failed', 'error');
+      btn.disabled = false;
+    }
+  });
+}
+
+async function handleImportFile(file) {
+  if (!file) return;
+  const name = file.name || 'imported';
+  const ext = (name.split('.').pop() || '').toLowerCase();
+
+  try {
+    if (ext === 'doex' || ext === 'json') {
+      const content = await fileToText(file);
+      const t0 = performance.now();
+      const res = await api.importText({ format: 'doex', content, name });
+      recordLatency(performance.now() - t0);
+      await setDesign(res.design, res.analyses || []);
+      navigate('sheet');
+      toast(`Opened LuminaDOE project "${res.design.name}".`, 'good');
+      return;
+    }
+
+    if (ext === 'dxpx' || ext === 'xml') {
+      const content = await fileToText(file);
+      const t0 = performance.now();
+      const res = await api.importText({ format: 'dxpx', content, name });
+      recordLatency(performance.now() - t0);
+      await setDesign(res.design, res.analyses || []);
+      navigate('sheet');
+      toast(`Imported Design-Expert file "${res.design.name}" (${res.design.rows.length} runs).`, 'good');
+      return;
+    }
+
+    if (ext === 'xlsx') {
+      const base64 = await fileToBase64(file);
+      const t0 = performance.now();
+      const probe = await api.importXlsxBase64({
+        base64,
+        name: name.replace(/\.[^.]+$/, ''),
+        response_cols: null,
+      });
+      recordLatency(performance.now() - t0);
+      openDelimitedImportModal({
+        fileName: name,
+        formatHint: 'xlsx',
+        base64Content: base64,
+        initialHeaders: probe.headers || [],
+        initialPreviewRows: probe.preview_rows || [],
+      });
+      return;
+    }
+
+    // CSV / TSV / TXT
+    const textContent = await fileToText(file);
+    openDelimitedImportModal({
+      fileName: name,
+      formatHint: ext === 'tsv' ? 'tsv' : 'csv',
+      textContent,
+    });
+  } catch (err) {
+    toast(err?.message || `Failed to import ${name}`, 'error');
+  }
+}
+
+/* ==========================================================================
+   Sample Loader
+   ========================================================================== */
+
+async function loadBuiltInSample(sampleId, openTarget = 'analysis') {
+  closePopover();
+  try {
+    const t0 = performance.now();
+    const table = await api.loadSample(sampleId);
+    recordLatency(performance.now() - t0);
+    await setDesign(table);
+    if (openTarget === 'analysis' && (table.responses || []).length > 0) {
+      navigate('analysis', { responseIdx: 0, analysisTab: 'anova' });
+    } else {
+      navigate('sheet');
+    }
+    toast(`Loaded "${table.name}" (${table.rows.length} runs).`, 'good');
+  } catch (err) {
+    toast(err?.message || `Failed to load sample "${sampleId}"`, 'error');
+  }
+}
+
+/* ==========================================================================
+   Shell Rendering (Top Ribbon, Left Nav Tree, Status Bar)
+   ========================================================================== */
+
+function renderProjectTitle() {
+  if (!dom.projectNameEl) return;
+  if (state.design) {
+    dom.projectNameEl.textContent = state.design.name || 'Untitled Design';
+    dom.projectNameEl.title = `${state.design.name} (${state.design.kind})`;
+  } else {
+    dom.projectNameEl.textContent = t('app.subtitle');
+    dom.projectNameEl.title = '';
+  }
+}
+
+function renderHealthPill() {
+  if (!dom.ribbonHealthPill) return;
+  const h = state.health;
+  if (!h) {
+    dom.ribbonHealthPill.innerHTML = `
+      <span class="status-dot warn"></span>
+      <span>${escapeHtml(t('app.connecting'))}</span>
+    `;
+    return;
+  }
+  if (h.offline) {
+    dom.ribbonHealthPill.innerHTML = `
+      <span class="status-dot offline"></span>
+      <span>${escapeHtml(t('app.offline'))}</span>
+    `;
+    return;
+  }
+  const modeLbl = h.mode === 'tauri' ? 'Tauri' : 'Bridge';
+  dom.ribbonHealthPill.innerHTML = `
+    <span class="status-dot online"></span>
+    <span>Rust doe_core · ${modeLbl}</span>
+  `;
+  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.0'} (${modeLbl})`;
+}
+
+function renderRibbonLabels() {
+  const setTxt = (id, txt) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = txt;
+  };
+  setTxt('ribbon-new-label', t('ribbon.newDesign'));
+  setTxt('ribbon-samples-label', t('ribbon.samples'));
+  setTxt('ribbon-import-label', t('ribbon.import'));
+  setTxt('ribbon-export-label', t('ribbon.export'));
+  setTxt('ribbon-dock-label', t('ribbon.toggleDock'));
+
+  if (dom.ribbonGlassSeg) {
+    dom.ribbonGlassSeg.querySelectorAll('[data-glass-mode]').forEach((btn) => {
+      const m = btn.dataset.glassMode;
+      btn.classList.toggle('active', state.glassMode === m);
+    });
+  }
+  if (dom.ribbonLangSeg) {
+    dom.ribbonLangSeg.querySelectorAll('[data-lang]').forEach((btn) => {
+      btn.classList.toggle('active', state.lang === btn.dataset.lang);
+    });
+  }
+  if (dom.ribbonThemeBtn) {
+    const isDark = state.theme === 'dark';
+    dom.ribbonThemeBtn.innerHTML = isDark
+      ? `<span>☾</span> <span>${escapeHtml(t('ribbon.themeDark'))}</span>`
+      : `<span>☀</span> <span>${escapeHtml(t('ribbon.themeLight'))}</span>`;
+    dom.ribbonThemeBtn.title = isDark
+      ? 'Dark Obsidian (Ctrl+Shift+D to switch)'
+      : 'Light Crystal (Ctrl+Shift+D to switch)';
+  }
+}
+
+function renderNavTree() {
+  if (!dom.navScroll) return;
+  const d = state.design;
+  const runStats = getActiveRunStats(d);
+  const responses = d?.responses || [];
+  const topD = state.lastOptSolutions?.[0]?.overall_desirability;
+
+  const isActive = (node, rIdx = null) => {
+    if (state.activeNode !== node) return false;
+    if (node === 'analysis' && rIdx !== null) {
+      return state.activeResponseIdx === rIdx;
+    }
+    return true;
+  };
+
+  const respItems =
+    responses.length > 0
+      ? responses
+          .map((r, idx) => {
+            const cachedAnova = state.anovaCache?.[idx];
+            const r2 = cachedAnova?.fit_stats?.r_squared;
+            const meta = Number.isFinite(r2)
+              ? `<span class="nav-item-meta">R²=${r2.toFixed(2)}</span>`
+              : r.units
+                ? `<span class="nav-item-meta">${escapeHtml(r.units)}</span>`
+                : '';
+            return `
+              <button type="button" class="glass-nav-item ${isActive('analysis', idx) ? 'active' : ''}" data-nav-node="analysis" data-resp-idx="${idx}">
+                <span class="nav-item-icon" style="color:var(--accent-emerald);">ƒ</span>
+                <span class="nav-item-label">${escapeHtml(r.id)}: ${escapeHtml(r.name)}</span>
+                ${meta}
+              </button>
+            `;
+          })
+          .join('')
+      : `<div class="text-xs text-muted" style="padding:4px 10px;">${escapeHtml(t('app.noDesign'))}</div>`;
+
+  dom.navScroll.innerHTML = `
+    <div class="nav-section">
+      <div class="nav-section-title">${escapeHtml(t('nav.design'))}</div>
+      <div class="nav-tree">
+        <button type="button" class="glass-nav-item ${isActive('summary') ? 'active' : ''}" data-nav-node="summary">
+          <span class="nav-item-icon">◈</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.summary'))}</span>
+        </button>
+        <button type="button" class="glass-nav-item ${isActive('sheet') ? 'active' : ''}" data-nav-node="sheet">
+          <span class="nav-item-icon">⊞</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.sheet'))}</span>
+          ${d ? `<span class="nav-item-meta">${runStats.active}/${runStats.total}</span>` : ''}
+        </button>
+        <button type="button" class="glass-nav-item ${isActive('notes') ? 'active' : ''}" data-nav-node="notes">
+          <span class="nav-item-icon">✎</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.notes'))}</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-section-title">${escapeHtml(t('nav.evaluation'))}</div>
+      <div class="nav-tree">
+        <button type="button" class="glass-nav-item ${isActive('evaluation') ? 'active' : ''}" data-nav-node="evaluation">
+          <span class="nav-item-icon">◫</span>
+          <span class="nav-item-label">${escapeHtml(t('eval.title'))}</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-section-title">${escapeHtml(t('nav.analysis'))}</div>
+      <div class="nav-tree">${respItems}</div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-section-title">${escapeHtml(t('nav.optimization'))}</div>
+      <div class="nav-tree">
+        <button type="button" class="glass-nav-item ${isActive('numerical') ? 'active' : ''}" data-nav-node="numerical">
+          <span class="nav-item-icon">✦</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.numerical'))}</span>
+          ${Number.isFinite(topD) ? `<span class="nav-item-meta" style="color:var(--accent-emerald);">D=${topD.toFixed(2)}</span>` : ''}
+        </button>
+        <button type="button" class="glass-nav-item ${isActive('graphical') ? 'active' : ''}" data-nav-node="graphical">
+          <span class="nav-item-icon">◎</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.graphical'))}</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-section-title">${escapeHtml(t('nav.postAnalysis'))}</div>
+      <div class="nav-tree">
+        <button type="button" class="glass-nav-item ${isActive('pointPrediction') ? 'active' : ''}" data-nav-node="pointPrediction">
+          <span class="nav-item-icon">⌖</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.pointPrediction'))}</span>
+        </button>
+        <button type="button" class="glass-nav-item ${isActive('confirmation') ? 'active' : ''}" data-nav-node="confirmation">
+          <span class="nav-item-icon">✓</span>
+          <span class="nav-item-label">${escapeHtml(t('nav.confirmation'))}</span>
+        </button>
+      </div>
+    </div>
+  `;
+
+  dom.navScroll.querySelectorAll('[data-nav-node]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const node = btn.dataset.navNode;
+      if (node === 'analysis') {
+        navigate('analysis', { responseIdx: Number(btn.dataset.respIdx) || 0 });
+      } else {
+        navigate(node);
+      }
+    });
+  });
+
+  const wizFooterBtn = document.getElementById('nav-wizard-btn');
+  if (wizFooterBtn) {
+    wizFooterBtn.classList.toggle('active', state.activeNode === 'wizard');
+    wizFooterBtn.textContent = `+ ${t('nav.wizard')}`;
+  }
+}
+
+function renderStatusBar() {
+  if (!dom.statusLeft || !dom.statusRight) return;
+  const d = state.design;
+  const online = state.health && !state.health.offline;
+
+  if (d) {
+    const rs = getActiveRunStats(d);
+    const runTxt =
+      rs.ignored > 0 ? `${rs.active}/${rs.total} runs` : `${rs.total} runs`;
+    dom.statusLeft.innerHTML = `
+      <span class="status-item">
+        <span class="status-dot ${online ? 'online' : 'warn'}"></span>
+        <strong>${escapeHtml(d.name)}</strong>
+      </span>
+      <span class="status-item">${runTxt} · ${(d.factors || []).length} factors · ${(d.responses || []).length} responses · ${escapeHtml(d.kind)}</span>
+    `;
+  } else {
+    dom.statusLeft.innerHTML = `
+      <span class="status-item">
+        <span class="status-dot ${online ? 'online' : 'warn'}"></span>
+        <span>${escapeHtml(t('app.noDesign'))}</span>
+      </span>
+    `;
+  }
+
+  const glassLabel =
+    state.glassMode === 'optical'
+      ? 'Optical Refraction'
+      : state.glassMode === 'balanced'
+        ? 'Balanced Glass'
+        : 'Scientific Flat';
+  const themeLabel = state.theme === 'dark' ? 'Dark Obsidian' : 'Light Crystal';
+  const latTxt =
+    state.lastLatencyMs !== null
+      ? `Rust Engine: ${state.lastLatencyMs.toFixed(1)} ms`
+      : `Mode: ${getTransportMode()}`;
+
+  dom.statusRight.innerHTML = `
+    <span class="status-item">${glassLabel}</span>
+    <span class="status-item">· ${themeLabel}</span>
+    <span class="status-item">· ${latTxt}</span>
+  `;
+}
+
+function openSamplesPopover(anchor) {
+  const wrap = document.createElement('div');
+  wrap.className = 'flex-col gap-1';
+  const samples = state.samples || [];
+
+  if (samples.length === 0) {
+    wrap.innerHTML = `<div class="p-3 text-xs text-muted">Loading benchmark samples...</div>`;
+  } else {
+    samples.forEach((s) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'glass-nav-item';
+      btn.style.flexDirection = 'column';
+      btn.style.alignItems = 'flex-start';
+      btn.style.gap = '3px';
+      const desc = state.lang === 'th' ? s.description_th || s.description_en : s.description_en;
+      btn.innerHTML = `
+        <div class="flex items-center justify-between w-full gap-2">
+          <strong style="font-size:12.5px;">${escapeHtml(s.title)}</strong>
+          <span class="glass-badge badge-info">${s.runs}r · ${s.factors}f · ${s.responses}y</span>
+        </div>
+        <div class="text-xs text-muted" style="white-space:normal;line-height:1.35;">${escapeHtml(desc.slice(0, 125))}${desc.length > 125 ? '…' : ''}</div>
+      `;
+      btn.addEventListener('click', () => loadBuiltInSample(s.id, 'analysis'));
+      wrap.appendChild(btn);
+    });
+  }
+
+  openPopover(anchor, wrap);
+}
+
+function openExportPopover(anchor) {
+  const wrap = document.createElement('div');
+  wrap.className = 'flex-col gap-1';
+
+  const items = [
+    { fmt: 'doex', icon: '💾', label: t('ribbon.exportDoex'), hint: 'Full project + models (Ctrl+S)' },
+    { fmt: 'xlsx', icon: '📊', label: t('ribbon.exportXlsx'), hint: 'Design + ANOVA sheets' },
+    { fmt: 'docx', icon: '📄', label: t('ribbon.exportDocx'), hint: 'APA / Journal report' },
+    { fmt: 'html_report', icon: '🖨', label: t('ribbon.exportHtml'), hint: 'Print-ready PDF/HTML' },
+    { fmt: 'csv', icon: '📑', label: t('ribbon.exportCsv'), hint: 'Comma-separated data' },
+    { fmt: 'tsv', icon: '📋', label: t('ribbon.exportTsv'), hint: 'Tab-delimited Excel' },
+  ];
+
+  items.forEach((it) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'glass-nav-item';
+    btn.innerHTML = `
+      <span class="nav-item-icon">${it.icon}</span>
+      <span class="nav-item-label">${escapeHtml(it.label)}</span>
+      <span class="nav-item-meta">${escapeHtml(it.hint)}</span>
+    `;
+    btn.addEventListener('click', () => handleExport(it.fmt));
+    wrap.appendChild(btn);
+  });
+
+  openPopover(anchor, wrap);
+}
+
+function mountShell() {
+  dom.app = document.getElementById('app');
+  dom.toastContainer = document.getElementById('toast-container');
+  dom.modalRoot = document.getElementById('modal-root');
+
+  dom.app.innerHTML = `
+    <div class="app-shell">
+      <!-- Top Liquid Glass Ribbon -->
+      <header class="top-ribbon glass-shell">
+        <div class="brand-lockup">
+          <button type="button" class="glass-btn glass-btn-ghost glass-btn-icon" id="ribbon-nav-toggle" title="${escapeHtml(t('ribbon.toggleNav'))}" aria-label="${escapeHtml(t('ribbon.toggleNav'))}">
+            ☰
+          </button>
+          <div class="brand-logo" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <polygon points="12,3 21,19 3,19" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" />
+              <polygon points="12,8 17,17.5 7,17.5" fill="#ffffff" fill-opacity="0.32" />
+            </svg>
+          </div>
+          <div class="brand-meta">
+            <span class="brand-title">LuminaDOE</span>
+            <span class="brand-subtitle truncate" id="ribbon-project-title" style="max-width:210px;">Design of Experiments Studio</span>
+          </div>
+        </div>
+
+        <div class="ribbon-actions">
+          <button type="button" class="glass-btn-primary glass-btn-sm" id="ribbon-new-btn" style="height:30px;">
+            <span>+</span> <span id="ribbon-new-label">${escapeHtml(t('ribbon.newDesign'))}</span>
+          </button>
+          <button type="button" class="glass-btn glass-btn-sm" id="ribbon-samples-btn" style="height:30px;">
+            <span>🧪</span> <span id="ribbon-samples-label">${escapeHtml(t('ribbon.samples'))}</span> <span>▾</span>
+          </button>
+          <button type="button" class="glass-btn glass-btn-sm" id="ribbon-import-btn" style="height:30px;">
+            <span>📥</span> <span id="ribbon-import-label">${escapeHtml(t('ribbon.import'))}</span>
+          </button>
+          <input type="file" id="ribbon-import-input" accept=".doex,.csv,.tsv,.xlsx,.dxpx,.json,.txt" style="display:none;" />
+          <button type="button" class="glass-btn glass-btn-sm" id="ribbon-export-btn" style="height:30px;">
+            <span>📤</span> <span id="ribbon-export-label">${escapeHtml(t('ribbon.export'))}</span> <span>▾</span>
+          </button>
+        </div>
+
+        <div class="ribbon-controls">
+          <div class="glass-segmented" id="ribbon-glass-seg" role="group" aria-label="Glass Mode" title="${escapeHtml(t('tooltip.glassMode'))}">
+            <button type="button" class="glass-segmented-btn" data-glass-mode="optical">Optical</button>
+            <button type="button" class="glass-segmented-btn" data-glass-mode="balanced">Balanced</button>
+            <button type="button" class="glass-segmented-btn" data-glass-mode="flat">Flat</button>
+          </div>
+
+          <button type="button" class="glass-btn glass-btn-sm" id="ribbon-theme-btn" style="height:28px;"></button>
+
+          <div class="glass-segmented" id="ribbon-lang-seg" role="group" aria-label="Language">
+            <button type="button" class="glass-segmented-btn" data-lang="en">EN</button>
+            <button type="button" class="glass-segmented-btn" data-lang="th">TH</button>
+          </div>
+
+          <button type="button" class="glass-btn glass-btn-sm active" id="ribbon-dock-toggle" style="height:28px;" title="Toggle Right Factors Tool Dock">
+            <span>🎛</span> <span id="ribbon-dock-label">${escapeHtml(t('ribbon.toggleDock'))}</span>
+          </button>
+
+          <button type="button" class="glass-btn glass-btn-sm" id="ribbon-help-btn" style="height:28px;min-width:28px;padding:0 8px;" title="Quick-Start Guide & Shortcuts (F1)">?</button>
+
+          <span class="glass-pill" id="ribbon-health-pill" style="height:28px;"></span>
+        </div>
+      </header>
+
+      <!-- Middle 3-Column Desktop Workspace -->
+      <div class="app-workspace" id="app-workspace">
+        <!-- Left Navigation Tree -->
+        <aside class="nav-sidebar glass-panel" aria-label="Study Navigation">
+          <div class="nav-scroll" id="nav-scroll"></div>
+          <div class="nav-footer">
+            <button type="button" class="glass-btn glass-btn-sm w-full" id="nav-wizard-btn">
+              + ${escapeHtml(t('nav.wizard'))}
+            </button>
+          </div>
+        </aside>
+
+        <!-- Center Main Stage -->
+        <main class="main-stage glass-panel">
+          <div class="stage-body" id="stage-body"></div>
+        </main>
+
+        <!-- Right Factors Tool Dock -->
+        <aside class="factors-dock glass-panel" id="factors-dock" aria-label="Factors Tool"></aside>
+      </div>
+
+      <!-- Bottom Status Bar -->
+      <footer class="app-statusbar glass-shell">
+        <div class="status-group" id="status-left"></div>
+        <div class="status-group" id="status-right"></div>
+      </footer>
+    </div>
+  `;
+
+  dom.workspace = document.getElementById('app-workspace');
+  dom.projectNameEl = document.getElementById('ribbon-project-title');
+  dom.ribbonSamplesBtn = document.getElementById('ribbon-samples-btn');
+  dom.ribbonExportBtn = document.getElementById('ribbon-export-btn');
+  dom.ribbonImportInput = document.getElementById('ribbon-import-input');
+  dom.ribbonHealthPill = document.getElementById('ribbon-health-pill');
+  dom.ribbonGlassSeg = document.getElementById('ribbon-glass-seg');
+  dom.ribbonThemeBtn = document.getElementById('ribbon-theme-btn');
+  dom.ribbonLangSeg = document.getElementById('ribbon-lang-seg');
+  dom.ribbonDockToggleBtn = document.getElementById('ribbon-dock-toggle');
+  dom.ribbonNavToggleBtn = document.getElementById('ribbon-nav-toggle');
+  dom.navScroll = document.getElementById('nav-scroll');
+  dom.stageBody = document.getElementById('stage-body');
+  dom.factorsDock = document.getElementById('factors-dock');
+  dom.statusLeft = document.getElementById('status-left');
+  dom.statusRight = document.getElementById('status-right');
+
+  // Wire ribbon interactions
+  document.getElementById('ribbon-new-btn').addEventListener('click', () => navigate('wizard'));
+  document.getElementById('nav-wizard-btn').addEventListener('click', () => navigate('wizard'));
+  document.getElementById('ribbon-help-btn').addEventListener('click', () => openQuickStartHelpModal());
+
+  dom.ribbonSamplesBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (activePopover && activePopover.dataset.kind === 'samples') {
+      closePopover();
+      return;
+    }
+    const pop = openSamplesPopover(dom.ribbonSamplesBtn);
+    pop.dataset.kind = 'samples';
+  });
+
+  document.getElementById('ribbon-import-btn').addEventListener('click', () => {
+    dom.ribbonImportInput.value = '';
+    dom.ribbonImportInput.click();
+  });
+
+  dom.ribbonImportInput.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) handleImportFile(file);
+  });
+
+  dom.ribbonExportBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (activePopover && activePopover.dataset.kind === 'export') {
+      closePopover();
+      return;
+    }
+    const pop = openExportPopover(dom.ribbonExportBtn);
+    pop.dataset.kind = 'export';
+  });
+
+  dom.ribbonGlassSeg.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-glass-mode]');
+    if (!btn) return;
+    const mode = applyOpticalGlassMode(btn.dataset.glassMode);
+    state.glassMode = mode;
+    renderRibbonLabels();
+    renderStatusBar();
+  });
+
+  const toggleTheme = () => {
+    const next = state.theme === 'dark' ? 'light' : 'dark';
+    state.theme = applyOpticalTheme(next);
+    renderRibbonLabels();
+    renderStatusBar();
+    renderActiveStage(); // re-renders charts with calibrated light/dark palettes
+  };
+
+  dom.ribbonThemeBtn.addEventListener('click', toggleTheme);
+
+  dom.ribbonLangSeg.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-lang]');
+    if (!btn) return;
+    const lang = applyI18nLang(btn.dataset.lang);
+    state.lang = lang;
+    refreshAll();
+  });
+
+  dom.ribbonDockToggleBtn.addEventListener('click', () => {
+    state.dockCollapsed = !state.dockCollapsed;
+    dom.workspace.classList.toggle('dock-collapsed', state.dockCollapsed);
+    dom.ribbonDockToggleBtn.classList.toggle('active', !state.dockCollapsed);
+  });
+
+  dom.ribbonNavToggleBtn.addEventListener('click', () => {
+    state.navCollapsed = !state.navCollapsed;
+    dom.workspace.classList.toggle('nav-collapsed', state.navCollapsed);
+  });
+
+  // Dismiss popovers on outside click
+  document.addEventListener('click', (ev) => {
+    if (activePopover && !activePopover.contains(ev.target)) {
+      closePopover();
+    }
+  });
+
+  // Global Drag & Drop file import (.doex, .dxpx, .xlsx, .csv, .tsv)
+  installGlobalFileDropZone();
+
+  // Global keyboard shortcuts
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closePopover();
+      closeModal();
+      return;
+    }
+    if (ev.key === 'F1') {
+      ev.preventDefault();
+      openQuickStartHelpModal();
+      return;
+    }
+    const mod = ev.ctrlKey || ev.metaKey;
+    if (mod && !ev.shiftKey && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      handleExport('doex');
+      return;
+    }
+    if (mod && !ev.shiftKey && ev.key.toLowerCase() === 'o') {
+      ev.preventDefault();
+      dom.ribbonImportInput.value = '';
+      dom.ribbonImportInput.click();
+      return;
+    }
+    if (mod && ev.shiftKey && ev.key.toLowerCase() === 'd') {
+      ev.preventDefault();
+      toggleTheme();
+    }
+  });
+}
+
+function openQuickStartHelpModal() {
+  closePopover();
+  const isTh = state.lang === 'th';
+  const title = isTh
+    ? 'คู่มือเริ่มต้นใช้งาน LuminaDOE (Quick-Start)'
+    : 'LuminaDOE Quick-Start Guide & Shortcuts';
+
+  const body = isTh
+    ? `
+      <div class="flex-col gap-3" style="font-size:13px;line-height:1.6;">
+        <div class="alert-info">
+          <span class="alert-icon">⚡</span>
+          <div class="alert-content">
+            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.0)</div>
+            <div class="alert-body">คำนวณ Type III ANOVA, Box-Cox, Auto Reduction + Hierarchy, Tukey HSD, WebGL2 3D Surface และ Multi-Response Desirability เทียบเท่ามาตรฐาน Design-Expert โดยข้อมูลไม่ถูกส่งออกนอกเครื่อง</div>
+          </div>
+        </div>
+        <div>
+          <strong>ขั้นตอนการใช้งาน 4 สเต็ป:</strong>
+          <ol style="margin:6px 0 0 18px;padding:0;">
+            <li><strong>สร้างหรือนำเข้าแผนการทดลอง:</strong> กด <code>+ สร้างการทดลองใหม่</code> (รองรับ CCD, Box-Behnken, 2-Level Full/Fractional, Plackett-Burman, General ANOVA) หรือ <strong>ลากไฟล์</strong> <code>.xlsx</code>, <code>.csv</code>, <code>.doex</code>, <code>.dxpx</code> มาวางในหน้าต่างนี้ได้เลย</li>
+            <li><strong>กรอกผลทดลอง:</strong> เปิด <em>ตารางการทดลอง</em> แล้ววางข้อมูลจาก Excel ด้วย <code>Ctrl+V</code> หรือติ๊ก <code>Ignore</code> เพื่อยกเว้น Run ที่ผิดปกติชั่วคราว</li>
+            <li><strong>วิเคราะห์ 7 แท็บ:</strong> ไล่จาก <em>Transform (Box-Cox) → Fit Summary → Model (Auto Reduction) → ANOVA &amp; Post-Hoc → Diagnostics → Model Graphs (2D Contour / 3D Surface)</em> พร้อมเลื่อน Slider ด้านขวาแบบเรียลไทม์</li>
+            <li><strong>หาสภาวะเหมาะสุดและส่งออก:</strong> ใช้ <em>Optimization (Numerical / Overlay Sweet Spot)</em> → <em>Confirmation</em> แล้วกด <code>ส่งออก</code> เป็น Word (<code>.docx</code>), Excel (<code>.xlsx</code>), หรือรูป <code>PNG 600 DPI / SVG</code></li>
+          </ol>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
+          <div class="glass-card" style="padding:10px 12px;">
+            <div class="text-xs text-muted">คีย์ลัด (Shortcuts)</div>
+            <div style="margin-top:4px;"><code>Ctrl+S</code> บันทึกโปรเจกต์ <code>.doex</code><br/><code>Ctrl+O</code> นำเข้าไฟล์ข้อมูล<br/><code>Ctrl+Shift+D</code> สลับโหมด สว่าง/มืด<br/><code>F1</code> เปิดคู่มือนี้ · <code>Esc</code> ปิดหน้าต่าง</div>
+          </div>
+          <div class="glass-card" style="padding:10px 12px;">
+            <div class="text-xs text-muted">เกณฑ์คุณภาพโมเดลแนะนำ</div>
+            <div style="margin-top:4px;">• Model <code>p &lt; 0.05</code> (Significant)<br/>• Lack of Fit <code>p ≥ 0.05</code> (Not Sig.)<br/>• <code>|Adj R² - Pred R²| &lt; 0.20</code><br/>• <code>Adeq Precision &gt; 4.0</code></div>
+          </div>
+        </div>
+      </div>
+    `
+    : `
+      <div class="flex-col gap-3" style="font-size:13px;line-height:1.6;">
+        <div class="alert-info">
+          <span class="alert-icon">⚡</span>
+          <div class="alert-content">
+            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.0)</div>
+            <div class="alert-body">Design-Expert-parity Type III ANOVA, Box-Cox transforms, hierarchical auto model reduction, Tukey HSD post-hoc, WebGL2 3D response surfaces, and Derringer-Suich multi-response optimization.</div>
+          </div>
+        </div>
+        <div>
+          <strong>4-Step Scientific Workflow:</strong>
+          <ol style="margin:6px 0 0 18px;padding:0;">
+            <li><strong>Create or Import Design:</strong> Click <code>+ New Design</code> (CCD, Box-Behnken, 2-Level Full/Fractional, Plackett-Burman, General Factorial) or <strong>drag &amp; drop</strong> any <code>.xlsx</code>, <code>.csv</code>, <code>.doex</code>, or <code>.dxpx</code> file onto this window.</li>
+            <li><strong>Enter Measurements:</strong> Open <em>Design Sheet</em> and paste directly from Excel (<code>Ctrl+V</code>), or toggle <code>Ignore</code> to exclude an outlier run without deleting data.</li>
+            <li><strong>Analyze (7-Step Ribbon):</strong> Follow <em>Transform (Box-Cox) → Fit Summary → Model (Auto Reduction) → ANOVA &amp; Post-Hoc → Diagnostics → Model Graphs (2D Contour / 3D Surface)</em> with live Factors Tool sliders.</li>
+            <li><strong>Optimize &amp; Publish:</strong> Run <em>Numerical Optimization</em> &amp; <em>Graphical Overlay (Sweet Spot)</em>, verify with <em>Confirmation Runs</em>, and export <code>.docx</code>, <code>.xlsx</code>, <code>HTML/PDF</code>, or clean white <code>PNG 600 DPI / SVG</code> charts.</li>
+          </ol>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
+          <div class="glass-card" style="padding:10px 12px;">
+            <div class="text-xs text-muted">Keyboard Shortcuts</div>
+            <div style="margin-top:4px;"><code>Ctrl+S</code> Save <code>.doex</code> project<br/><code>Ctrl+O</code> Import file<br/><code>Ctrl+Shift+D</code> Toggle Light / Dark<br/><code>F1</code> Quick-Start Help · <code>Esc</code> Close</div>
+          </div>
+          <div class="glass-card" style="padding:10px 12px;">
+            <div class="text-xs text-muted">Healthy Model Checklist</div>
+            <div style="margin-top:4px;">• Model <code>p &lt; 0.05</code> (Significant)<br/>• Lack of Fit <code>p ≥ 0.05</code> (Not Sig.)<br/>• <code>|Adj R² - Pred R²| &lt; 0.20</code><br/>• <code>Adeq Precision &gt; 4.0</code></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+  const bodyEl = document.createElement('div');
+  bodyEl.innerHTML = body;
+  const footerEl = document.createElement('div');
+  footerEl.className = 'flex items-center justify-end gap-2';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'glass-btn-primary';
+  closeBtn.id = 'help-close-btn';
+  closeBtn.textContent = isTh ? 'เข้าใจแล้ว' : 'Got It';
+  closeBtn.addEventListener('click', closeModal);
+  footerEl.appendChild(closeBtn);
+
+  openModal({ title, bodyEl, footerEl, size: 'lg' });
+}
+
+function installGlobalFileDropZone() {
+  let dragDepth = 0;
+  let overlay = document.getElementById('global-drop-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'global-drop-overlay';
+    overlay.style.cssText =
+      'position:fixed;inset:0;z-index:900;display:none;align-items:center;justify-content:center;' +
+      'background:rgba(14,165,233,0.16);backdrop-filter:blur(8px);pointer-events:none;';
+    overlay.innerHTML = `
+      <div class="glass-modal" style="padding:28px 40px;text-align:center;border:2px dashed var(--accent-primary);">
+        <div style="font-size:32px;margin-bottom:8px;">📥</div>
+        <div style="font-size:16px;font-weight:700;" id="global-drop-title">Drop file to import into LuminaDOE</div>
+        <div class="text-xs text-muted" style="margin-top:4px;">.xlsx · .csv · .tsv · .doex · .dxpx</div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+  }
+
+  const hasFiles = (ev) => Array.from(ev.dataTransfer?.types || []).includes('Files');
+
+  window.addEventListener('dragenter', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    dragDepth += 1;
+    const titleEl = overlay.querySelector('#global-drop-title');
+    if (titleEl) {
+      titleEl.textContent =
+        state.lang === 'th'
+          ? 'วางไฟล์เพื่อนำเข้าสู่ LuminaDOE'
+          : 'Drop file to import into LuminaDOE';
+    }
+    overlay.style.display = 'flex';
+  });
+
+  window.addEventListener('dragover', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+  });
+
+  window.addEventListener('dragleave', (ev) => {
+    if (!hasFiles(ev)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) overlay.style.display = 'none';
+  });
+
+  window.addEventListener('drop', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    dragDepth = 0;
+    overlay.style.display = 'none';
+    const file = ev.dataTransfer?.files?.[0];
+    if (file) handleImportFile(file);
+  });
+}
+
+/* ==========================================================================
+   Bootstrap Sequence
+   ========================================================================== */
+
+async function bootstrap() {
+  // 1. Initialize Real-Optical Liquid Glass (Snell bevel filters + Fresnel specular tracker)
+  initOpticalGlass({ theme: 'light', glassMode: 'optical' });
+  state.theme = getTheme();
+  state.glassMode = getGlassMode();
+  state.lang = getLang();
+
+  // 2. Mount Desktop Shell immediately
+  mountShell();
+  renderRibbonLabels();
+  renderHealthPill();
+  renderNavTree();
+  renderStatusBar();
+
+  // Show loading indicator on initial stage
+  dom.stageBody.innerHTML = `
+    <div class="stage-content">
+      <div class="glass-card empty-state" style="min-height:320px;">
+        <span class="loading-spinner" style="width:28px;height:28px;border-width:3px;"></span>
+        <h3 class="empty-state-title">LuminaDOE</h3>
+        <p class="text-muted">Connecting to Rust <code>doe_core</code> statistical engine…</p>
+      </div>
+    </div>
+  `;
+
+  // 3. Check Rust engine health & fetch built-in benchmark samples
+  try {
+    const t0 = performance.now();
+    const [healthRes, samplesRes] = await Promise.all([
+      api.health(),
+      api.listSamples().catch(() => []),
+    ]);
+    recordLatency(performance.now() - t0);
+    state.health = healthRes;
+    state.samples = Array.isArray(samplesRes) ? samplesRes : [];
+    renderHealthPill();
+    renderStatusBar();
+  } catch (err) {
+    state.health = { offline: true, error: err?.message };
+    renderHealthPill();
+    renderStatusBar();
+    dom.stageBody.innerHTML = `
+      <div class="stage-content">
+        <div class="alert-critical">
+          <span class="alert-icon">✖</span>
+          <div class="alert-content">
+            <div class="alert-title">${escapeHtml(t('app.offline'))}</div>
+            <div class="alert-body">${escapeHtml(err?.message || 'Unable to connect to Rust doe_bridge backend.')}</div>
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // 4. If launched via Windows file association (.doex / .dxpx double-click), load that file first!
+  try {
+    const launchFile = await takeLaunchFile();
+    if (launchFile && launchFile.content && launchFile.format) {
+      const imp = await api.importText({
+        format: launchFile.format,
+        content: launchFile.content,
+        name: launchFile.filename || 'Opened Project',
+      });
+      if (imp?.design) {
+        await setDesign(imp.design, imp.analyses || null);
+        navigate(imp.design.responses?.length ? 'analysis' : 'sheet', {
+          responseIdx: 0,
+          analysisTab: 'anova',
+        });
+        toast(`Opened ${launchFile.filename}`, 'good');
+        return;
+      }
+    }
+  } catch (err) {
+    toast(err?.message || 'Could not open associated project file.', 'warn');
+  }
+
+  // 5. Auto-load Montgomery Ex. 11.1 Chemical Process CCD & open directly on Analysis -> R1: Yield -> ANOVA
+  try {
+    const t0 = performance.now();
+    const table = await api.loadSample('montgomery_ccd_chemical');
+    recordLatency(performance.now() - t0);
+    await setDesign(table);
+    navigate('analysis', { responseIdx: 0, analysisTab: 'anova' });
+  } catch (err) {
+    toast(err?.message || 'Could not auto-load default sample.', 'warn');
+    navigate('wizard');
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => bootstrap());
+} else {
+  bootstrap();
+}

@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+/src-tauri/target/
+**/*.rs.bk
+
+# Windows installer staging output
+/dist-windows/
+
+# Python / Playwright caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+*.log
