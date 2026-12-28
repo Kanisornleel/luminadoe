@@ -32,7 +32,7 @@
     "targets": ["nsis", "msi"],
     "publisher": "LuminaDOE Contributors",
     "category": "Productivity",
-    "shortDescription": "Native DOE, ANOVA & Response Surface Methodology Studio",
+    "shortDescription": "Native DOE, ANOVA and Response Surface Methodology Studio",
     "longDescription": "LuminaDOE is a fast, offline-first native statistical workbench for Design of Experiments (Factorial, Fractional Factorial, Plackett-Burman, Central Composite, Box-Behnken, General Factorial), Type III ANOVA, Diagnostics, Desirability Optimization, and Publication Reports.",
     "icon": [
       "icons/32x32.png",
@@ -45,7 +45,7 @@
       {
         "ext": ["doex"],
         "name": "LuminaDOEProject",
-        "description": "LuminaDOE Experiment Design & ANOVA Project",
+        "description": "LuminaDOE Experiment Design and ANOVA Project",
         "mimeType": "application/vnd.luminadoe.project+json",
         "role": "Editor",
         "rank": "Owner"
