@@ -45,6 +45,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           workspaces: |
             . -> target
             src-tauri -> src-tauri/target
@@ -73,13 +74,11 @@ jobs:
           cargo tauri build --bundles "$env:BUNDLE_TARGETS" 2>&1 | Tee-Object -FilePath tauri-build.log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            $tail = Get-Content -Path tauri-build.log -Tail 40
-            foreach ($line in $tail) {
-              if ($line.Trim().Length -gt 0) {
-                $escaped = $line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
-                Write-Host "::error::$escaped"
-              }
-            }
+            $errLines = Select-String -Path tauri-build.log -Pattern 'error(\[|:)|Error|FAILED|panicked|cannot|mismatch|not found' | Select-Object -Last 35 | ForEach-Object { $_.Line }
+            $tailLines = Get-Content -Path tauri-build.log -Tail 35
+            $summary = "=== MATCHED ERRORS ===`n" + ($errLines -join "`n") + "`n=== LAST 35 LINES ===`n" + ($tailLines -join "`n")
+            $escaped = $summary -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+            Write-Host "::error title=Tauri Windows Build Failed::$escaped"
             exit $code
           }
 
