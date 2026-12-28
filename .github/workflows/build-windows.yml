@@ -68,7 +68,20 @@ jobs:
         working-directory: src-tauri
         env:
           BUNDLE_TARGETS: ${{ inputs.bundle_targets || 'nsis,msi' }}
-        run: cargo tauri build --bundles "$env:BUNDLE_TARGETS"
+        run: |
+          $ErrorActionPreference = "Continue"
+          cargo tauri build --bundles "$env:BUNDLE_TARGETS" 2>&1 | Tee-Object -FilePath tauri-build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = Get-Content -Path tauri-build.log -Tail 40
+            foreach ($line in $tail) {
+              if ($line.Trim().Length -gt 0) {
+                $escaped = $line -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+                Write-Host "::error::$escaped"
+              }
+            }
+            exit $code
+          }
 
       - name: Stage Windows installers & generate SHA-256 checksums
         run: |

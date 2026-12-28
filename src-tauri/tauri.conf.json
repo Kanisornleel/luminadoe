@@ -44,7 +44,7 @@
     "fileAssociations": [
       {
         "ext": ["doex"],
-        "name": "LuminaDOE Project",
+        "name": "LuminaDOEProject",
         "description": "LuminaDOE Experiment Design & ANOVA Project",
         "mimeType": "application/vnd.luminadoe.project+json",
         "role": "Editor",
@@ -52,7 +52,7 @@
       },
       {
         "ext": ["dxpx"],
-        "name": "Design-Expert Project",
+        "name": "DesignExpertProject",
         "description": "Stat-Ease Design-Expert XML Project",
         "mimeType": "application/vnd.statease.dxpx+xml",
         "role": "Viewer",
