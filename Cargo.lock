@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "doe_bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "doe_core",
 ]
 
 [[package]]
 name = "doe_core"
-version = "0.1.0"
+version = "0.1.1"

@@ -430,11 +430,10 @@ async function setDesign(table, optionalAnalyses = null) {
   state.lastOptSolutions = [];
   state.activeAxisRoles = {};
   state.activeAxes = null;
+  state.activeResponseIdx = 0;
+  state.activeAnalysisTab = 'anova';
 
   const responses = table.responses || [];
-  if (state.activeResponseIdx >= responses.length) {
-    state.activeResponseIdx = 0;
-  }
 
   // Synchronously seed valid AnalysisConfigs so any immediate view render works without null gaps
   const defaultOrder = detectSuggestedDefaultOrder(table);
@@ -1153,25 +1152,29 @@ function renderHealthPill() {
   if (!dom.ribbonHealthPill) return;
   const h = state.health;
   if (!h) {
+    const label = t('app.connecting');
     dom.ribbonHealthPill.innerHTML = `
       <span class="status-dot warn"></span>
-      <span>${escapeHtml(t('app.connecting'))}</span>
+      <span class="health-pill-label">${escapeHtml(label)}</span>
     `;
+    dom.ribbonHealthPill.title = label;
     return;
   }
   if (h.offline) {
+    const label = t('app.offline');
     dom.ribbonHealthPill.innerHTML = `
       <span class="status-dot offline"></span>
-      <span>${escapeHtml(t('app.offline'))}</span>
+      <span class="health-pill-label">${escapeHtml(label)}</span>
     `;
+    dom.ribbonHealthPill.title = label;
     return;
   }
   const modeLbl = h.mode === 'tauri' ? 'Tauri' : 'Bridge';
   dom.ribbonHealthPill.innerHTML = `
     <span class="status-dot online"></span>
-    <span>Rust doe_core · ${modeLbl}</span>
+    <span class="health-pill-label">Rust doe_core · ${modeLbl}</span>
   `;
-  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.0'} (${modeLbl})`;
+  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.1'} (${modeLbl})`;
 }
 
 function renderRibbonLabels() {
@@ -1399,7 +1402,7 @@ function openSamplesPopover(anchor) {
     });
   }
 
-  openPopover(anchor, wrap);
+  return openPopover(anchor, wrap);
 }
 
 function openExportPopover(anchor) {
@@ -1428,7 +1431,7 @@ function openExportPopover(anchor) {
     wrap.appendChild(btn);
   });
 
-  openPopover(anchor, wrap);
+  return openPopover(anchor, wrap);
 }
 
 function mountShell() {
@@ -1669,7 +1672,7 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.0)</div>
+            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.1)</div>
             <div class="alert-body">คำนวณ Type III ANOVA, Box-Cox, Auto Reduction + Hierarchy, Tukey HSD, WebGL2 3D Surface และ Multi-Response Desirability เทียบเท่ามาตรฐาน Design-Expert โดยข้อมูลไม่ถูกส่งออกนอกเครื่อง</div>
           </div>
         </div>
@@ -1699,7 +1702,7 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.0)</div>
+            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.1)</div>
             <div class="alert-body">Design-Expert-parity Type III ANOVA, Box-Cox transforms, hierarchical auto model reduction, Tukey HSD post-hoc, WebGL2 3D response surfaces, and Derringer-Suich multi-response optimization.</div>
           </div>
         </div>
@@ -1802,10 +1805,11 @@ function installGlobalFileDropZone() {
 
 async function bootstrap() {
   // 1. Initialize Real-Optical Liquid Glass (Snell bevel filters + Fresnel specular tracker)
-  initOpticalGlass({ theme: 'light', glassMode: 'optical' });
+  initOpticalGlass();
   state.theme = getTheme();
   state.glassMode = getGlassMode();
   state.lang = getLang();
+  document.documentElement.lang = state.lang;
 
   // 2. Mount Desktop Shell immediately
   mountShell();

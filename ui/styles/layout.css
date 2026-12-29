@@ -64,6 +64,7 @@ body {
   position: relative;
   z-index: var(--z-shell);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--ribbon-height) minmax(0, 1fr) var(--statusbar-height);
   width: 100vw;
   height: 100vh;
@@ -79,6 +80,9 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: var(--ribbon-height);
   padding: 0 14px;
   border-radius: 0;
@@ -485,8 +489,12 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: var(--statusbar-height);
   padding: 0 14px;
+  overflow: hidden;
   border-radius: 0;
   border-bottom: none;
   border-left: none;
@@ -501,12 +509,14 @@ body {
   align-items: center;
   gap: 12px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .status-item {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   white-space: nowrap;
 }
 
@@ -1417,10 +1427,275 @@ body {
 /* --------------------------------------------------------------------------
    12. Responsive Breakpoints (Compact Laptops & Narrow Windows)
    -------------------------------------------------------------------------- */
+@media (max-width: 1419px) {
+  .brand-subtitle {
+    max-width: 150px !important;
+  }
+
+  .glass-tabs {
+    max-width: 100%;
+  }
+
+  .stepper-bar {
+    overflow-x: visible;
+  }
+
+  .stepper-bar .glass-tabs,
+  .analysis-stepper {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+}
+
+@media (max-width: 1380px) {
+  .app-ribbon,
+  .top-ribbon {
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .brand-lockup {
+    gap: 8px;
+  }
+
+  .brand-logo {
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
+  }
+
+  .brand-logo svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .brand-title {
+    font-size: 14px;
+  }
+
+  .brand-subtitle {
+    display: none;
+  }
+
+  .ribbon-actions {
+    gap: 4px;
+    padding: 2px 0;
+    overflow-x: visible;
+  }
+
+  .ribbon-actions > button {
+    flex-shrink: 0;
+  }
+
+  .ribbon-controls {
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .top-ribbon .glass-btn:not(.glass-btn-icon),
+  .top-ribbon .glass-btn-primary {
+    padding: 0 8px;
+    gap: 4px;
+    font-size: var(--text-xs);
+  }
+
+  .top-ribbon .glass-segmented-btn {
+    padding: 0 7px;
+    font-size: var(--text-xs);
+  }
+
+  #ribbon-health-pill {
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .stepper-bar .glass-tab,
+  .analysis-stepper .glass-tab {
+    height: 28px;
+    padding: 0 9px;
+    gap: 5px;
+  }
+}
+
 @media (max-width: 1240px) {
-  :root {
+  :root,
+  html[data-theme="light"],
+  html[data-theme="dark"] {
     --nav-width: 222px;
     --dock-width: 248px;
+  }
+
+  #ribbon-dock-label {
+    display: none;
+  }
+
+  #ribbon-dock-toggle {
+    min-width: 28px;
+    padding: 0 7px;
+  }
+}
+
+@media (max-width: 1180px) {
+  :root,
+  html[data-theme="light"],
+  html[data-theme="dark"] {
+    --nav-width: 196px;
+    --dock-width: 224px;
+  }
+
+  .app-ribbon,
+  .top-ribbon {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .brand-lockup {
+    gap: 6px;
+  }
+
+  #ribbon-nav-toggle {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    font-size: 13px;
+  }
+
+  .brand-logo {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+  }
+
+  .brand-logo svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .brand-title {
+    font-size: 13.5px;
+  }
+
+  .ribbon-actions,
+  .ribbon-controls {
+    gap: 4px;
+  }
+
+  .top-ribbon .glass-btn:not(.glass-btn-icon),
+  .top-ribbon .glass-btn-primary {
+    padding: 0 7px;
+    font-size: var(--text-xs);
+    gap: 4px;
+  }
+
+  .top-ribbon .glass-segmented-btn {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  #ribbon-theme-btn {
+    padding: 0 7px;
+    font-size: var(--text-xs);
+    gap: 4px;
+  }
+
+  #ribbon-health-pill {
+    min-width: 28px;
+    padding: 0 8px;
+    gap: 0;
+    justify-content: center;
+  }
+
+  #ribbon-health-pill .health-pill-label,
+  #ribbon-health-pill > span:not(.status-dot) {
+    display: none;
+  }
+
+  .app-workspace {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .app-workspace.dock-collapsed .nav-sidebar {
+    margin-right: 8px;
+  }
+
+  .nav-sidebar {
+    padding: 8px;
+  }
+
+  .nav-sidebar .glass-nav-item {
+    padding: 6px 8px;
+    gap: 6px;
+    font-size: var(--text-xs);
+  }
+
+  .nav-children {
+    padding-left: 12px;
+    margin-left: 10px;
+  }
+
+  .stage-body {
+    padding: 12px 14px 20px;
+  }
+
+  .stepper-bar .glass-tabs,
+  .analysis-stepper {
+    gap: 3px;
+    padding: 3px;
+  }
+
+  .stepper-bar .glass-tab,
+  .analysis-stepper .glass-tab {
+    height: 26px;
+    padding: 0 8px;
+    gap: 4px;
+    font-size: var(--text-xs);
+  }
+
+  .stepper-bar .glass-tab .step-num,
+  .analysis-stepper .glass-tab .step-num {
+    width: 15px;
+    height: 15px;
+    font-size: 9.5px;
+  }
+
+  .factors-dock {
+    padding: 8px 10px;
+  }
+
+  .factor-control-card {
+    padding: 8px 9px;
+  }
+
+  .factors-dock input[data-actual-input] {
+    width: 72px !important;
+  }
+
+  .factors-dock .dock-footer .glass-btn,
+  .factors-dock .dock-footer .glass-btn-primary {
+    padding: 0 6px;
+    font-size: 10px;
+    gap: 3px;
+  }
+
+  .app-statusbar,
+  .status-bar {
+    padding: 0 10px;
+    gap: 8px;
+    font-size: var(--text-2xs);
+  }
+
+  .status-group {
+    gap: 8px;
+  }
+
+  .status-item strong {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 
 use crate::coding::{
@@ -7,7 +7,10 @@ use crate::coding::{
     ColumnGroup, EncodedDesign,
 };
 use crate::error::{DoeError, DoeResult};
-use crate::math::linalg::{detect_column_aliases, fit_ols, mean, Matrix, OlsSolution};
+use crate::math::linalg::{
+    detect_column_aliases, fit_ols, fit_ols_ss_only_cols, independent_subset_columns, mean,
+    Matrix, OlsSolution,
+};
 use crate::math::stats::{
     f_sf, norm_inv, studentized_range_inv, studentized_range_sf, t_inv, t_two_tailed_p,
 };
@@ -389,30 +392,17 @@ fn compute_pure_error(active_rows: &[&RunRow], y: &[f64], include_blocks: bool) 
     (ss_pe, df_pe)
 }
 
-fn compute_fit_statistics(
-    y: &[f64],
-    sol_full: &OlsSolution,
+/// Compute `(r_squared, adj_r_squared, log_likelihood, aic, aicc, bic)` from summary SS/df/rank.
+fn compute_r2_and_ic(
+    n: usize,
+    rank: usize,
     ss_model: f64,
     df_model: usize,
-) -> FitStatistics {
-    let n = y.len();
+    ss_res: f64,
+    df_res: usize,
+    ms_res: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
     let nf = n as f64;
-    let y_mean = mean(y);
-    let ss_res = sol_full.ss_res;
-    let df_res = sol_full.df_res;
-    let ms_res = sol_full.ms_res;
-
-    let std_dev = if ms_res.is_finite() && ms_res >= 0.0 {
-        ms_res.sqrt()
-    } else {
-        f64::NAN
-    };
-    let cv_percent = if std_dev.is_finite() && y_mean.abs() > 1e-15 {
-        100.0 * std_dev / y_mean.abs()
-    } else {
-        f64::NAN
-    };
-
     // Design-Expert convention: exclude Block SS and Curvature SS from R^2 denominator.
     let ss_denom = ss_model + ss_res;
     let df_denom = df_model + df_res;
@@ -437,6 +427,50 @@ fn compute_fit_statistics(
             f64::NAN
         }
     };
+
+    // Gaussian log-likelihood, AIC, AICc, BIC.
+    // Total estimated parameters k = rank (regression params incl. intercept) + 1 (sigma^2).
+    let k_param = (rank + 1) as f64;
+    let sigma2_mle = (ss_res / nf).max(1e-28);
+    let log_likelihood = -0.5 * nf * ((2.0 * PI).ln() + sigma2_mle.ln() + 1.0);
+    let aic = -2.0 * log_likelihood + 2.0 * k_param;
+    let aicc = if nf - k_param - 1.0 > 0.0 {
+        aic + (2.0 * k_param * (k_param + 1.0)) / (nf - k_param - 1.0)
+    } else {
+        f64::NAN
+    };
+    let bic = -2.0 * log_likelihood + k_param * nf.ln();
+
+    (r_squared, adj_r_squared, log_likelihood, aic, aicc, bic)
+}
+
+fn compute_fit_statistics(
+    y: &[f64],
+    sol_full: &OlsSolution,
+    ss_model: f64,
+    df_model: usize,
+) -> FitStatistics {
+    let n = y.len();
+    let nf = n as f64;
+    let y_mean = mean(y);
+    let ss_res = sol_full.ss_res;
+    let df_res = sol_full.df_res;
+    let ms_res = sol_full.ms_res;
+
+    let std_dev = if ms_res.is_finite() && ms_res >= 0.0 {
+        ms_res.sqrt()
+    } else {
+        f64::NAN
+    };
+    let cv_percent = if std_dev.is_finite() && y_mean.abs() > 1e-15 {
+        100.0 * std_dev / y_mean.abs()
+    } else {
+        f64::NAN
+    };
+
+    let ss_denom = ss_model + ss_res;
+    let (r_squared, adj_r_squared, log_likelihood, aic, aicc, bic) =
+        compute_r2_and_ic(n, sol_full.rank, ss_model, df_model, ss_res, df_res, ms_res);
 
     // PRESS and Predicted R^2 (undefined if any leverage h_ii >= 1 - 1e-9).
     let mut has_unit_leverage = false;
@@ -491,19 +525,6 @@ fn compute_fit_statistics(
         }
     };
 
-    // Gaussian log-likelihood, AIC, AICc, BIC.
-    // Total estimated parameters k = rank (regression params incl. intercept) + 1 (sigma^2).
-    let k_param = (sol_full.rank + 1) as f64;
-    let sigma2_mle = (ss_res / nf).max(1e-28);
-    let log_likelihood = -0.5 * nf * ((2.0 * PI).ln() + sigma2_mle.ln() + 1.0);
-    let aic = -2.0 * log_likelihood + 2.0 * k_param;
-    let aicc = if nf - k_param - 1.0 > 0.0 {
-        aic + (2.0 * k_param * (k_param + 1.0)) / (nf - k_param - 1.0)
-    } else {
-        f64::NAN
-    };
-    let bic = -2.0 * log_likelihood + k_param * nf.ln();
-
     FitStatistics {
         std_dev,
         mean: y_mean,
@@ -520,8 +541,14 @@ fn compute_fit_statistics(
     }
 }
 
-fn compute_column_vifs(x_active: &Matrix, enc: &EncodedDesign, indep_cols: &[usize]) -> Vec<Option<f64>> {
+fn compute_column_vifs(
+    x_active: &Matrix,
+    enc: &EncodedDesign,
+    indep_cols: &[usize],
+    sol_full: &OlsSolution,
+) -> Vec<Option<f64>> {
     let p_act = indep_cols.len();
+    let full_rank = sol_full.rank == p_act;
     let mut vifs = vec![None; p_act];
     for (pos, &orig_col) in indep_cols.iter().enumerate() {
         if enc.columns[orig_col].group == ColumnGroup::Intercept {
@@ -534,15 +561,31 @@ fn compute_column_vifs(x_active: &Matrix, enc: &EncodedDesign, indep_cols: &[usi
             vifs[pos] = None;
             continue;
         }
-        let other_pos: Vec<usize> = (0..p_act).filter(|&k| k != pos).collect();
-        if other_pos.is_empty() {
+        if p_act <= 1 {
             vifs[pos] = Some(1.0);
             continue;
         }
-        let x_other = x_active.select_cols(&other_pos);
-        match fit_ols(&x_other, &col_vec) {
-            Ok(sol) => {
-                let r2 = (1.0 - sol.ss_res / ss_tot).clamp(0.0, 1.0);
+        let ss_res_opt = if full_rank {
+            let xtx_jj = sol_full.xtx_pinv.get(pos, pos);
+            if xtx_jj > EPS_ZERO && xtx_jj.is_finite() {
+                // Exact block-inverse identity: ((X^T X)^-1)_{jj} = 1 / SS_res(x_j ~ X_{-j})
+                Some(1.0 / xtx_jj)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ss_res = match ss_res_opt {
+            Some(v) => Ok(v),
+            None => {
+                let other_pos: Vec<usize> = (0..p_act).filter(|&k| k != pos).collect();
+                fit_ols_ss_only_cols(x_active, &other_pos, &col_vec).map(|(ss, _)| ss)
+            }
+        };
+        match ss_res {
+            Ok(ss) => {
+                let r2 = (1.0 - ss / ss_tot).clamp(0.0, 1.0);
                 let one_minus_r2 = 1.0 - r2;
                 if one_minus_r2 < 1e-12 {
                     vifs[pos] = Some(f64::INFINITY);
@@ -1051,9 +1094,9 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
     let (block_row, ss_res_blocks, rank_blocks) = if !active_block_cols.is_empty() {
         let mut cols_ib = vec![0usize];
         cols_ib.extend_from_slice(&active_block_cols);
-        let sol_blocks = fit_ols(&enc.x.select_cols(&cols_ib), &y)?;
-        let ss_blk = (ss_total - sol_blocks.ss_res).max(0.0);
-        let df_blk = sol_blocks.rank.saturating_sub(1);
+        let (ss_res_b, rank_b) = fit_ols_ss_only_cols(&enc.x, &cols_ib, &y)?;
+        let ss_blk = (ss_total - ss_res_b).max(0.0);
+        let df_blk = rank_b.saturating_sub(1);
         let ms_blk = if df_blk > 0 {
             ss_blk / df_blk as f64
         } else {
@@ -1070,7 +1113,7 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
             significant: false,
             is_aliased: false,
         };
-        (Some(row), sol_blocks.ss_res, sol_blocks.rank)
+        (Some(row), ss_res_b, rank_b)
     } else {
         (None, ss_total, 1usize)
     };
@@ -1083,15 +1126,15 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
         .curvature_col_index
         .filter(|ci| indep_set.contains(ci));
 
-    let sol_model = if let Some(ci) = curv_active {
+    let (ss_res_model, rank_model) = if let Some(ci) = curv_active {
         let cols_no_curv: Vec<usize> = indep_cols.iter().copied().filter(|&c| c != ci).collect();
-        fit_ols(&enc.x.select_cols(&cols_no_curv), &y)?
+        fit_ols_ss_only_cols(&enc.x, &cols_no_curv, &y)?
     } else {
-        sol_full.clone()
+        (sol_full.ss_res, sol_full.rank)
     };
 
-    let ss_model = (ss_res_blocks - sol_model.ss_res).max(0.0);
-    let df_model = sol_model.rank.saturating_sub(rank_blocks);
+    let ss_model = (ss_res_blocks - ss_res_model).max(0.0);
+    let df_model = rank_model.saturating_sub(rank_blocks);
     let ms_model = if df_model > 0 {
         ss_model / df_model as f64
     } else {
@@ -1119,8 +1162,8 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
     // Curvature row (whenever curvature column was built)
     let curvature_row = if let Some(ci) = enc.curvature_col_index {
         let is_curv_aliased = !indep_set.contains(&ci);
-        let ss_curv = (sol_model.ss_res - sol_full.ss_res).max(0.0);
-        let df_curv = sol_full.rank.saturating_sub(sol_model.rank);
+        let ss_curv = (ss_res_model - sol_full.ss_res).max(0.0);
+        let df_curv = sol_full.rank.saturating_sub(rank_model);
         let ms_curv = if df_curv > 0 {
             ss_curv / df_curv as f64
         } else {
@@ -1142,6 +1185,12 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
         None
     };
 
+    // Map original column index -> active position in `x_full` / `sol_full`
+    let mut pos_by_col: Vec<Option<usize>> = vec![None; enc.x.cols];
+    for (pos, &orig_col) in indep_cols.iter().enumerate() {
+        pos_by_col[orig_col] = Some(pos);
+    }
+
     // 3. Per-Term Sum of Squares (Type I / II / III)
     let active_term_cols: Vec<Vec<usize>> = enc
         .term_col_indices
@@ -1157,6 +1206,7 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
     let mut term_rows = Vec::with_capacity(config.terms.len());
     match config.ss_type {
         SumOfSquaresType::TypeIII => {
+            let full_rank = sol_full.rank == indep_cols.len();
             for (ti, term) in config.terms.iter().enumerate() {
                 let label = term.label(&table.factors);
                 let tcols = &active_term_cols[ti];
@@ -1174,14 +1224,39 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
                     });
                     continue;
                 }
-                let cols_without: Vec<usize> = indep_cols
-                    .iter()
-                    .copied()
-                    .filter(|c| !tcols.contains(c))
-                    .collect();
-                let sol_without = fit_ols(&enc.x.select_cols(&cols_without), &y)?;
-                let ss_t = (sol_without.ss_res - sol_full.ss_res).max(0.0);
-                let df_t = sol_full.rank.saturating_sub(sol_without.rank);
+                let (ss_t, df_t) = if full_rank && tcols.len() == 1 {
+                    let pos = pos_by_col[tcols[0]].unwrap();
+                    let xtx_jj = sol_full.xtx_pinv.get(pos, pos);
+                    if xtx_jj > EPS_ZERO && xtx_jj.is_finite() {
+                        // Exact Type III SS for a 1-df term in a full-rank model: beta_j^2 / ((X^T X)^-1)_{jj}
+                        let b = sol_full.beta[pos];
+                        ((b * b) / xtx_jj, 1usize)
+                    } else {
+                        let cols_without: Vec<usize> = indep_cols
+                            .iter()
+                            .copied()
+                            .filter(|c| !tcols.contains(c))
+                            .collect();
+                        let (ss_without, rank_without) =
+                            fit_ols_ss_only_cols(&enc.x, &cols_without, &y)?;
+                        (
+                            (ss_without - sol_full.ss_res).max(0.0),
+                            sol_full.rank.saturating_sub(rank_without),
+                        )
+                    }
+                } else {
+                    let cols_without: Vec<usize> = indep_cols
+                        .iter()
+                        .copied()
+                        .filter(|c| !tcols.contains(c))
+                        .collect();
+                    let (ss_without, rank_without) =
+                        fit_ols_ss_only_cols(&enc.x, &cols_without, &y)?;
+                    (
+                        (ss_without - sol_full.ss_res).max(0.0),
+                        sol_full.rank.saturating_sub(rank_without),
+                    )
+                };
                 let ms_t = if df_t > 0 { ss_t / df_t as f64 } else { f64::NAN };
                 let (f_t, p_t) = compute_f_and_p(ms_t, df_t, ms_res, df_res);
                 let partially_aliased = tcols.len() < enc.term_col_indices[ti].len();
@@ -1222,11 +1297,11 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
                     continue;
                 }
                 running_cols.extend_from_slice(tcols);
-                let sol_step = fit_ols(&enc.x.select_cols(&running_cols), &y)?;
-                let ss_t = (prev_ss_res - sol_step.ss_res).max(0.0);
-                let df_t = sol_step.rank.saturating_sub(prev_rank);
-                prev_ss_res = sol_step.ss_res;
-                prev_rank = sol_step.rank;
+                let (step_ss_res, step_rank) = fit_ols_ss_only_cols(&enc.x, &running_cols, &y)?;
+                let ss_t = (prev_ss_res - step_ss_res).max(0.0);
+                let df_t = step_rank.saturating_sub(prev_rank);
+                prev_ss_res = step_ss_res;
+                prev_rank = step_rank;
                 let ms_t = if df_t > 0 { ss_t / df_t as f64 } else { f64::NAN };
                 let (f_t, p_t) = compute_f_and_p(ms_t, df_t, ms_res, df_res);
                 let partially_aliased = tcols.len() < enc.term_col_indices[ti].len();
@@ -1280,14 +1355,14 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
                     .filter(|c| !tcols.contains(c))
                     .collect();
 
-                let sol_no_desc = if desc_cols.is_empty() {
-                    sol_full.clone()
+                let (ss_no_desc, rank_no_desc) = if desc_cols.is_empty() {
+                    (sol_full.ss_res, sol_full.rank)
                 } else {
-                    fit_ols(&enc.x.select_cols(&cols_no_desc), &y)?
+                    fit_ols_ss_only_cols(&enc.x, &cols_no_desc, &y)?
                 };
-                let sol_no_t = fit_ols(&enc.x.select_cols(&cols_no_t_no_desc), &y)?;
-                let ss_t = (sol_no_t.ss_res - sol_no_desc.ss_res).max(0.0);
-                let df_t = sol_no_desc.rank.saturating_sub(sol_no_t.rank);
+                let (ss_no_t, rank_no_t) = fit_ols_ss_only_cols(&enc.x, &cols_no_t_no_desc, &y)?;
+                let ss_t = (ss_no_t - ss_no_desc).max(0.0);
+                let df_t = rank_no_desc.saturating_sub(rank_no_t);
                 let ms_t = if df_t > 0 { ss_t / df_t as f64 } else { f64::NAN };
                 let (f_t, p_t) = compute_f_and_p(ms_t, df_t, ms_res, df_res);
                 let partially_aliased = tcols.len() < enc.term_col_indices[ti].len();
@@ -1380,11 +1455,7 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
     let fit_stats = compute_fit_statistics(&y, &sol_full, ss_model, df_model);
 
     // 6. Coefficients in Terms of Coded Factors (with exact VIFs)
-    let vifs_active = compute_column_vifs(&x_full, &enc, &indep_cols);
-    let mut pos_by_col: BTreeMap<usize, usize> = BTreeMap::new();
-    for (pos, &orig_col) in indep_cols.iter().enumerate() {
-        pos_by_col.insert(orig_col, pos);
-    }
+    let vifs_active = compute_column_vifs(&x_full, &enc, &indep_cols, &sol_full);
 
     let t_crit = if df_res > 0 {
         t_inv(1.0 - 0.5 * config.alpha, df_res as f64)
@@ -1398,7 +1469,7 @@ pub fn analyze_anova(table: &DesignTable, config: &AnalysisConfig) -> DoeResult<
             ColumnGroup::Term(ti) => Some(ti),
             _ => None,
         };
-        if let Some(&pos) = pos_by_col.get(&col.col_index) {
+        if let Some(pos) = pos_by_col[col.col_index] {
             let est = sol_full.beta[pos];
             let xtx_jj = sol_full.xtx_pinv.get(pos, pos).max(0.0);
             let se = if ms_res.is_finite() && ms_res >= 0.0 {
@@ -1562,17 +1633,16 @@ pub fn compute_fit_summary(
     let ss_total: f64 = y.iter().map(|&yi| (yi - y_mean).powi(2)).sum();
     let has_blocks = !enc_mean.block_col_indices.is_empty();
 
-    let (indep_mean, _) = detect_column_aliases(&enc_mean.x, ALIAS_TOL);
-    let sol_base = fit_ols(&enc_mean.x.select_cols(&indep_mean), &y)?;
+    let mean_cols: Vec<usize> = (0..enc_mean.x.cols).collect();
+    let indep_mean = independent_subset_columns(&enc_mean.x, &mean_cols, ALIAS_TOL);
+    let (ss_res_blocks, rank_blocks) = fit_ols_ss_only_cols(&enc_mean.x, &indep_mean, &y)?;
     let (block_ss, block_df) = if has_blocks {
-        let ss_b = (ss_total - sol_base.ss_res).max(0.0);
-        let df_b = sol_base.rank.saturating_sub(1);
+        let ss_b = (ss_total - ss_res_blocks).max(0.0);
+        let df_b = rank_blocks.saturating_sub(1);
         (Some(ss_b), df_b)
     } else {
         (None, 0)
     };
-    let ss_res_blocks = sol_base.ss_res;
-    let rank_blocks = sol_base.rank;
 
     let (ss_pe, df_pe) = compute_pure_error(&active_rows, &y, has_blocks);
     let ms_pe = if df_pe > 0 {
@@ -1591,7 +1661,7 @@ pub fn compute_fit_summary(
 
     let mut evals: Vec<OrderFitEval> = Vec::new();
     let mut prev_term_count = 0usize;
-    let mut prev_sol: Option<OlsSolution> = None;
+    let mut prev_ss_rank: Option<(f64, usize)> = None;
 
     for &order in &candidate_orders {
         let terms = generate_terms_for_order(&table.factors, order);
@@ -1602,10 +1672,13 @@ pub fn compute_fit_summary(
         prev_term_count = terms.len();
 
         let enc = build_design_matrix(table, &terms, Some(response_index), include_blocks, false)?;
-        let (indep_cols, aliases) = detect_column_aliases(&enc.x, ALIAS_TOL);
-        let is_aliased = aliases
+        let all_cols: Vec<usize> = (0..enc.x.cols).collect();
+        let indep_cols = independent_subset_columns(&enc.x, &all_cols, ALIAS_TOL);
+        let indep_set: HashSet<usize> = indep_cols.iter().copied().collect();
+        let is_aliased = enc
+            .columns
             .iter()
-            .any(|(col_idx, _)| matches!(enc.columns[*col_idx].group, ColumnGroup::Term(_)));
+            .any(|col| matches!(col.group, ColumnGroup::Term(_)) && !indep_set.contains(&col.col_index));
 
         let sol = fit_ols(&enc.x.select_cols(&indep_cols), &y)?;
         let ss_model = (ss_res_blocks - sol.ss_res).max(0.0);
@@ -1622,9 +1695,9 @@ pub fn compute_fit_summary(
             let ss_m = (n as f64) * y_mean * y_mean;
             (ss_m, 1usize, ss_m, None, None)
         } else {
-            let psol = prev_sol.as_ref().unwrap();
-            let ss_d = (psol.ss_res - sol.ss_res).max(0.0);
-            let df_d = sol.rank.saturating_sub(psol.rank);
+            let (prev_ss, prev_rank) = prev_ss_rank.unwrap();
+            let ss_d = (prev_ss - sol.ss_res).max(0.0);
+            let df_d = sol.rank.saturating_sub(prev_rank);
             let ms_d = if df_d > 0 {
                 ss_d / df_d as f64
             } else {
@@ -1652,7 +1725,7 @@ pub fn compute_fit_summary(
 
         let fit_stats = compute_fit_statistics(&y, &sol, ss_model, df_model);
 
-        prev_sol = Some(sol.clone());
+        prev_ss_rank = Some((sol.ss_res, sol.rank));
         evals.push(OrderFitEval {
             order,
             aliased: is_aliased,
@@ -1986,15 +2059,15 @@ pub fn compute_factorial_effects(
     let ss_block = if !active_block_cols.is_empty() {
         let mut cols_ib = vec![0usize];
         cols_ib.extend_from_slice(&active_block_cols);
-        let sol_b = fit_ols(&enc.x.select_cols(&cols_ib), &y)?;
-        (ss_total - sol_b.ss_res).max(0.0)
+        let (ss_res_b, _) = fit_ols_ss_only_cols(&enc.x, &cols_ib, &y)?;
+        (ss_total - ss_res_b).max(0.0)
     } else {
         0.0
     };
     let ss_curv = if let Some(ci) = enc.curvature_col_index.filter(|c| indep_set.contains(c)) {
         let cols_nc: Vec<usize> = indep_cols.iter().copied().filter(|&c| c != ci).collect();
-        let sol_nc = fit_ols(&enc.x.select_cols(&cols_nc), &y)?;
-        (sol_nc.ss_res - sol.ss_res).max(0.0)
+        let (ss_res_nc, _) = fit_ols_ss_only_cols(&enc.x, &cols_nc, &y)?;
+        (ss_res_nc - sol.ss_res).max(0.0)
     } else {
         0.0
     };
@@ -2219,10 +2292,172 @@ fn terms_to_add_with_hierarchy(
     added
 }
 
-fn score_for_criterion(report: &AnovaReport, criterion: SelectionCriterion) -> f64 {
+struct SubsetEval {
+    indep_cols: Vec<usize>,
+    all_indep: bool,
+    ss_res: f64,
+    rank: usize,
+    df_res: usize,
+    ms_res: f64,
+    df_model: usize,
+    r_squared: f64,
+    adj_r_squared: f64,
+    aicc: f64,
+    bic: f64,
+}
+
+struct ReductionContext {
+    enc: EncodedDesign,
+    term_to_idx: HashMap<ModelTerm, usize>,
+    y: Vec<f64>,
+    n: usize,
+    ss_res_blocks: f64,
+    rank_blocks: usize,
+}
+
+impl ReductionContext {
+    fn new(
+        table: &DesignTable,
+        base_config: &AnalysisConfig,
+        all_terms: &[ModelTerm],
+    ) -> DoeResult<Self> {
+        if base_config.response_index >= table.responses.len() {
+            return Err(DoeError::InvalidInput(format!(
+                "Response index {} out of range (table has {} responses)",
+                base_config.response_index,
+                table.responses.len()
+            )));
+        }
+        if !(base_config.alpha > 0.0 && base_config.alpha < 1.0) {
+            return Err(DoeError::InvalidInput(format!(
+                "Significance level alpha must be in (0, 1), got {}",
+                base_config.alpha
+            )));
+        }
+
+        let enc = build_design_matrix(
+            table,
+            all_terms,
+            Some(base_config.response_index),
+            base_config.include_blocks,
+            base_config.include_curvature,
+        )?;
+
+        let y_raw: Vec<f64> = enc
+            .active_row_indices
+            .iter()
+            .map(|&idx| table.rows[idx].responses[base_config.response_index].unwrap())
+            .collect();
+        let y = transform_vector(&y_raw, base_config.transform)?;
+        let n = y.len();
+        if n < 2 {
+            return Err(DoeError::InsufficientData(
+                "ANOVA requires at least 2 active observations".into(),
+            ));
+        }
+
+        let y_mean = mean(&y);
+        let ss_total: f64 = y.iter().map(|&yi| (yi - y_mean).powi(2)).sum();
+
+        let (ss_res_blocks, rank_blocks) = if !enc.block_col_indices.is_empty() {
+            let mut cols_ib = Vec::with_capacity(1 + enc.block_col_indices.len());
+            cols_ib.push(0);
+            cols_ib.extend_from_slice(&enc.block_col_indices);
+            let indep_ib = independent_subset_columns(&enc.x, &cols_ib, ALIAS_TOL);
+            if indep_ib.len() > 1 {
+                fit_ols_ss_only_cols(&enc.x, &indep_ib, &y)?
+            } else {
+                (ss_total, 1usize)
+            }
+        } else {
+            (ss_total, 1usize)
+        };
+
+        let mut term_to_idx = HashMap::with_capacity(all_terms.len());
+        for (ti, term) in all_terms.iter().enumerate() {
+            term_to_idx.insert(term.clone(), ti);
+        }
+
+        Ok(Self {
+            enc,
+            term_to_idx,
+            y,
+            n,
+            ss_res_blocks,
+            rank_blocks,
+        })
+    }
+
+    fn build_subset_cols(&self, terms: &[ModelTerm]) -> Vec<usize> {
+        let mut cols = Vec::with_capacity(1 + self.enc.block_col_indices.len() + terms.len() + 1);
+        cols.push(0);
+        cols.extend_from_slice(&self.enc.block_col_indices);
+        for term in terms {
+            if let Some(&ti) = self.term_to_idx.get(term) {
+                cols.extend_from_slice(&self.enc.term_col_indices[ti]);
+            }
+        }
+        if let Some(ci) = self.enc.curvature_col_index {
+            cols.push(ci);
+        }
+        cols
+    }
+
+    fn eval_subset(&self, terms: &[ModelTerm], known_all_indep: bool) -> DoeResult<SubsetEval> {
+        let cols = self.build_subset_cols(terms);
+        let (indep_cols, all_indep) = if known_all_indep {
+            (cols, true)
+        } else {
+            let total = cols.len();
+            let indep = independent_subset_columns(&self.enc.x, &cols, ALIAS_TOL);
+            let all = indep.len() == total;
+            (indep, all)
+        };
+
+        let (ss_res, rank) = fit_ols_ss_only_cols(&self.enc.x, &indep_cols, &self.y)?;
+        let (ss_res_model, rank_model) = if let Some(ci) = self.enc.curvature_col_index {
+            if indep_cols.contains(&ci) {
+                let cols_no_curv: Vec<usize> =
+                    indep_cols.iter().copied().filter(|&c| c != ci).collect();
+                fit_ols_ss_only_cols(&self.enc.x, &cols_no_curv, &self.y)?
+            } else {
+                (ss_res, rank)
+            }
+        } else {
+            (ss_res, rank)
+        };
+
+        let ss_model = (self.ss_res_blocks - ss_res_model).max(0.0);
+        let df_model = rank_model.saturating_sub(self.rank_blocks);
+        let df_res = self.n.saturating_sub(rank);
+        let ms_res = if df_res > 0 {
+            ss_res / df_res as f64
+        } else {
+            f64::NAN
+        };
+        let (r_squared, adj_r_squared, _, _, aicc, bic) =
+            compute_r2_and_ic(self.n, rank, ss_model, df_model, ss_res, df_res, ms_res);
+
+        Ok(SubsetEval {
+            indep_cols,
+            all_indep,
+            ss_res,
+            rank,
+            df_res,
+            ms_res,
+            df_model,
+            r_squared,
+            adj_r_squared,
+            aicc,
+            bic,
+        })
+    }
+}
+
+fn score_for_criterion(eval: &SubsetEval, criterion: SelectionCriterion) -> f64 {
     let v = match criterion {
-        SelectionCriterion::AICc => report.fit_stats.aicc,
-        SelectionCriterion::BIC => report.fit_stats.bic,
+        SelectionCriterion::AICc => eval.aicc,
+        SelectionCriterion::BIC => eval.bic,
         SelectionCriterion::PValue => f64::NAN,
     };
     if v.is_finite() {
@@ -2232,31 +2467,15 @@ fn score_for_criterion(report: &AnovaReport, criterion: SelectionCriterion) -> f
     }
 }
 
-fn partial_f_p_for_addition(base: &AnovaReport, expanded: &AnovaReport) -> Option<f64> {
-    let df_gain = expanded.model_row.df.saturating_sub(base.model_row.df);
-    if df_gain == 0 || expanded.residual_row.df == 0 {
+fn partial_f_p_for_addition(base: &SubsetEval, expanded: &SubsetEval) -> Option<f64> {
+    let df_gain = expanded.df_model.saturating_sub(base.df_model);
+    if df_gain == 0 || expanded.df_res == 0 {
         return None;
     }
-    let ss_gain = (base.residual_row.ss - expanded.residual_row.ss).max(0.0);
+    let ss_gain = (base.ss_res - expanded.ss_res).max(0.0);
     let ms_gain = ss_gain / df_gain as f64;
-    let (_, p) = compute_f_and_p(
-        ms_gain,
-        df_gain,
-        expanded.residual_row.ms,
-        expanded.residual_row.df,
-    );
+    let (_, p) = compute_f_and_p(ms_gain, df_gain, expanded.ms_res, expanded.df_res);
     p
-}
-
-fn eval_type_iii(
-    table: &DesignTable,
-    base_config: &AnalysisConfig,
-    terms: &[ModelTerm],
-) -> DoeResult<AnovaReport> {
-    let mut cfg = base_config.clone();
-    cfg.terms = terms.to_vec();
-    cfg.ss_type = SumOfSquaresType::TypeIII;
-    analyze_anova(table, &cfg)
 }
 
 /// Automatically select/reduce model terms via `Backward`, `Forward`, or `Stepwise`
@@ -2313,12 +2532,21 @@ pub fn reduce_model(
         SelectionMethod::Forward | SelectionMethod::Stepwise => Vec::new(),
     };
 
+    let all_terms = canonicalize_terms(&if maintain_hierarchy {
+        enforce_hierarchy(&candidates)
+    } else {
+        candidates.clone()
+    });
+    let ctx = ReductionContext::new(table, base_config, &all_terms)?;
+    let mut cur_eval = ctx.eval_subset(&current, false)?;
+
     let max_iters = candidates.len() * 4 + 32;
     let mut visited: HashSet<Vec<ModelTerm>> = HashSet::new();
     visited.insert(current.clone());
 
     // Helper closure for one backward removal step; returns true if a term was removed.
     let try_backward_step = |current: &mut Vec<ModelTerm>,
+                             cur_eval: &mut SubsetEval,
                              steps: &mut Vec<ReductionStep>,
                              step_no: &mut usize,
                              visited: &mut HashSet<Vec<ModelTerm>>,
@@ -2327,48 +2555,179 @@ pub fn reduce_model(
         if current.is_empty() {
             return Ok(false);
         }
-        let cur_report = eval_type_iii(table, base_config, current)?;
 
         // First drop any completely aliased removable leaf term cleanly
-        for (ti, term) in current.iter().enumerate() {
-            if cur_report.term_rows[ti].is_aliased
-                && cur_report.term_rows[ti].df == 0
-                && is_term_removable(term, current, maintain_hierarchy)
-            {
-                let mut next = current.clone();
-                let removed = next.remove(ti);
-                next = canonicalize_terms(&next);
-                if !check_visited || !visited.contains(&next) {
-                    let next_rep = eval_type_iii(table, base_config, &next)?;
-                    *step_no += 1;
-                    steps.push(ReductionStep {
-                        step: *step_no,
-                        action: ReductionAction::Removed,
-                        terms_affected: vec![removed.label(&table.factors)],
-                        criterion_value: 1.0,
-                        r_squared: next_rep.fit_stats.r_squared,
-                        adj_r_squared: next_rep.fit_stats.adj_r_squared,
-                        aicc: next_rep.fit_stats.aicc,
-                        bic: next_rep.fit_stats.bic,
-                    });
-                    *current = next.clone();
-                    visited.insert(next);
-                    return Ok(true);
+        if !cur_eval.all_indep || cur_eval.rank < cur_eval.indep_cols.len() {
+            let indep_set: HashSet<usize> = cur_eval.indep_cols.iter().copied().collect();
+            for (ti, term) in current.iter().enumerate() {
+                if !is_term_removable(term, current, maintain_hierarchy) {
+                    continue;
+                }
+                let orig_tcols = &ctx.enc.term_col_indices[ctx.term_to_idx[term]];
+                let active_tcols: Vec<usize> = orig_tcols
+                    .iter()
+                    .copied()
+                    .filter(|c| indep_set.contains(c))
+                    .collect();
+                let is_zero_df_aliased = if active_tcols.is_empty() {
+                    true
+                } else if active_tcols.len() < orig_tcols.len()
+                    && cur_eval.rank < cur_eval.indep_cols.len()
+                {
+                    let cols_without: Vec<usize> = cur_eval
+                        .indep_cols
+                        .iter()
+                        .copied()
+                        .filter(|c| !active_tcols.contains(c))
+                        .collect();
+                    let (_, rank_without) =
+                        fit_ols_ss_only_cols(&ctx.enc.x, &cols_without, &ctx.y)?;
+                    cur_eval.rank.saturating_sub(rank_without) == 0
+                } else {
+                    false
+                };
+                if is_zero_df_aliased {
+                    let mut next = current.clone();
+                    let removed = next.remove(ti);
+                    next = canonicalize_terms(&next);
+                    if !check_visited || !visited.contains(&next) {
+                        let next_eval = ctx.eval_subset(&next, false)?;
+                        *step_no += 1;
+                        steps.push(ReductionStep {
+                            step: *step_no,
+                            action: ReductionAction::Removed,
+                            terms_affected: vec![removed.label(&table.factors)],
+                            criterion_value: 1.0,
+                            r_squared: next_eval.r_squared,
+                            adj_r_squared: next_eval.adj_r_squared,
+                            aicc: next_eval.aicc,
+                            bic: next_eval.bic,
+                        });
+                        *current = next.clone();
+                        *cur_eval = next_eval;
+                        visited.insert(next);
+                        return Ok(true);
+                    }
                 }
             }
         }
 
         match criterion {
             SelectionCriterion::PValue => {
-                if cur_report.residual_row.df == 0 {
+                if cur_eval.df_res == 0 {
                     return Ok(false);
                 }
+
+                let removable: Vec<usize> = (0..current.len())
+                    .filter(|&ti| is_term_removable(&current[ti], current, maintain_hierarchy))
+                    .collect();
+                if removable.is_empty() {
+                    return Ok(false);
+                }
+
+                let mut pos_by_col: Vec<Option<usize>> = vec![None; ctx.enc.x.cols];
+                for (pos, &orig_col) in cur_eval.indep_cols.iter().enumerate() {
+                    pos_by_col[orig_col] = Some(pos);
+                }
+
+                let mut single_col_removable = 0usize;
+                for &ti in &removable {
+                    let orig_tcols = &ctx.enc.term_col_indices[ctx.term_to_idx[&current[ti]]];
+                    let active_cnt = orig_tcols
+                        .iter()
+                        .filter(|&&c| pos_by_col[c].is_some())
+                        .count();
+                    if active_cnt == 1 {
+                        single_col_removable += 1;
+                    }
+                }
+
+                // When full-rank with >= 2 removable 1-df terms, compute a single QR `fit_ols`
+                // and obtain exact Type III SS = beta_j^2 / ((X^T X)^-1)_{jj} in O(1) per term.
+                let sol_full_opt = if cur_eval.rank == cur_eval.indep_cols.len()
+                    && single_col_removable >= 2
+                {
+                    let x_sub = ctx.enc.x.select_cols(&cur_eval.indep_cols);
+                    Some(fit_ols(&x_sub, &ctx.y)?)
+                } else {
+                    None
+                };
+
+                let (base_ss_res, base_rank, base_df_res, base_ms_res) = match &sol_full_opt {
+                    Some(sol) => (sol.ss_res, sol.rank, sol.df_res, sol.ms_res),
+                    None => (
+                        cur_eval.ss_res,
+                        cur_eval.rank,
+                        cur_eval.df_res,
+                        cur_eval.ms_res,
+                    ),
+                };
+
                 let mut worst: Option<(usize, f64)> = None;
-                for (ti, term) in current.iter().enumerate() {
-                    if !is_term_removable(term, current, maintain_hierarchy) {
+                for &ti in &removable {
+                    let orig_tcols = &ctx.enc.term_col_indices[ctx.term_to_idx[&current[ti]]];
+                    let active_tcols: Vec<usize> = orig_tcols
+                        .iter()
+                        .copied()
+                        .filter(|&c| pos_by_col[c].is_some())
+                        .collect();
+                    if active_tcols.is_empty() {
                         continue;
                     }
-                    if let Some(p_val) = cur_report.term_rows[ti].p_value {
+
+                    let (ss_t, df_t) = if let Some(ref sol) = sol_full_opt {
+                        if sol.rank == cur_eval.indep_cols.len() && active_tcols.len() == 1 {
+                            let pos = pos_by_col[active_tcols[0]].unwrap();
+                            let xtx_jj = sol.xtx_pinv.get(pos, pos);
+                            if xtx_jj > EPS_ZERO && xtx_jj.is_finite() {
+                                let b = sol.beta[pos];
+                                ((b * b) / xtx_jj, 1usize)
+                            } else {
+                                let cols_without: Vec<usize> = cur_eval
+                                    .indep_cols
+                                    .iter()
+                                    .copied()
+                                    .filter(|c| !active_tcols.contains(c))
+                                    .collect();
+                                let (ss_without, rank_without) =
+                                    fit_ols_ss_only_cols(&ctx.enc.x, &cols_without, &ctx.y)?;
+                                (
+                                    (ss_without - base_ss_res).max(0.0),
+                                    base_rank.saturating_sub(rank_without),
+                                )
+                            }
+                        } else {
+                            let cols_without: Vec<usize> = cur_eval
+                                .indep_cols
+                                .iter()
+                                .copied()
+                                .filter(|c| !active_tcols.contains(c))
+                                .collect();
+                            let (ss_without, rank_without) =
+                                fit_ols_ss_only_cols(&ctx.enc.x, &cols_without, &ctx.y)?;
+                            (
+                                (ss_without - base_ss_res).max(0.0),
+                                base_rank.saturating_sub(rank_without),
+                            )
+                        }
+                    } else {
+                        let cols_without: Vec<usize> = cur_eval
+                            .indep_cols
+                            .iter()
+                            .copied()
+                            .filter(|c| !active_tcols.contains(c))
+                            .collect();
+                        let (ss_without, rank_without) =
+                            fit_ols_ss_only_cols(&ctx.enc.x, &cols_without, &ctx.y)?;
+                        (
+                            (ss_without - base_ss_res).max(0.0),
+                            base_rank.saturating_sub(rank_without),
+                        )
+                    };
+
+                    let ms_t = if df_t > 0 { ss_t / df_t as f64 } else { f64::NAN };
+                    let (_, p_opt) = compute_f_and_p(ms_t, df_t, base_ms_res, base_df_res);
+                    if let Some(p_val) = p_opt {
                         if worst.map_or(true, |(_, wp)| p_val > wp) {
                             worst = Some((ti, p_val));
                         }
@@ -2380,19 +2739,20 @@ pub fn reduce_model(
                         let removed = next.remove(ti);
                         next = canonicalize_terms(&next);
                         if !check_visited || !visited.contains(&next) {
-                            let next_rep = eval_type_iii(table, base_config, &next)?;
+                            let next_eval = ctx.eval_subset(&next, cur_eval.all_indep)?;
                             *step_no += 1;
                             steps.push(ReductionStep {
                                 step: *step_no,
                                 action: ReductionAction::Removed,
                                 terms_affected: vec![removed.label(&table.factors)],
                                 criterion_value: max_p,
-                                r_squared: next_rep.fit_stats.r_squared,
-                                adj_r_squared: next_rep.fit_stats.adj_r_squared,
-                                aicc: next_rep.fit_stats.aicc,
-                                bic: next_rep.fit_stats.bic,
+                                r_squared: next_eval.r_squared,
+                                adj_r_squared: next_eval.adj_r_squared,
+                                aicc: next_eval.aicc,
+                                bic: next_eval.bic,
                             });
                             *current = next.clone();
+                            *cur_eval = next_eval;
                             visited.insert(next);
                             return Ok(true);
                         }
@@ -2401,8 +2761,8 @@ pub fn reduce_model(
                 Ok(false)
             }
             SelectionCriterion::AICc | SelectionCriterion::BIC => {
-                let cur_score = score_for_criterion(&cur_report, criterion);
-                let mut best: Option<(usize, f64, Vec<ModelTerm>, AnovaReport)> = None;
+                let cur_score = score_for_criterion(cur_eval, criterion);
+                let mut best: Option<(usize, f64, Vec<ModelTerm>, SubsetEval)> = None;
                 for (ti, term) in current.iter().enumerate() {
                     if !is_term_removable(term, current, maintain_hierarchy) {
                         continue;
@@ -2413,19 +2773,19 @@ pub fn reduce_model(
                     if check_visited && visited.contains(&trial) {
                         continue;
                     }
-                    if let Ok(trial_rep) = eval_type_iii(table, base_config, &trial) {
-                        let score = score_for_criterion(&trial_rep, criterion);
+                    if let Ok(trial_eval) = ctx.eval_subset(&trial, cur_eval.all_indep) {
+                        let score = score_for_criterion(&trial_eval, criterion);
                         let improves = if cur_score.is_infinite() {
                             score.is_finite()
                         } else {
                             score < cur_score - 1e-9
                         };
                         if improves && best.as_ref().map_or(true, |b| score < b.1) {
-                            best = Some((ti, score, trial, trial_rep));
+                            best = Some((ti, score, trial, trial_eval));
                         }
                     }
                 }
-                if let Some((ti, score, next, next_rep)) = best {
+                if let Some((ti, score, next, next_eval)) = best {
                     let removed_lbl = current[ti].label(&table.factors);
                     *step_no += 1;
                     steps.push(ReductionStep {
@@ -2433,12 +2793,13 @@ pub fn reduce_model(
                         action: ReductionAction::Removed,
                         terms_affected: vec![removed_lbl],
                         criterion_value: score,
-                        r_squared: next_rep.fit_stats.r_squared,
-                        adj_r_squared: next_rep.fit_stats.adj_r_squared,
-                        aicc: next_rep.fit_stats.aicc,
-                        bic: next_rep.fit_stats.bic,
+                        r_squared: next_eval.r_squared,
+                        adj_r_squared: next_eval.adj_r_squared,
+                        aicc: next_eval.aicc,
+                        bic: next_eval.bic,
                     });
                     *current = next.clone();
+                    *cur_eval = next_eval;
                     visited.insert(next);
                     return Ok(true);
                 }
@@ -2449,18 +2810,18 @@ pub fn reduce_model(
 
     // Helper closure for one forward addition step; returns true if terms were added.
     let try_forward_step = |current: &mut Vec<ModelTerm>,
+                            cur_eval: &mut SubsetEval,
                             steps: &mut Vec<ReductionStep>,
                             step_no: &mut usize,
                             visited: &mut HashSet<Vec<ModelTerm>>,
                             check_visited: bool|
      -> DoeResult<bool> {
-        let cur_report = eval_type_iii(table, base_config, current)?;
-        let cur_score = score_for_criterion(&cur_report, criterion);
+        let cur_score = score_for_criterion(cur_eval, criterion);
 
         match criterion {
             SelectionCriterion::PValue => {
-                // Tuple: (p_gain, num_added, ss_res, added_terms, trial_terms, trial_report)
-                let mut best: Option<(f64, usize, f64, Vec<ModelTerm>, Vec<ModelTerm>, AnovaReport)> =
+                // Tuple: (p_gain, num_added, ss_res, added_terms, trial_terms, trial_eval)
+                let mut best: Option<(f64, usize, f64, Vec<ModelTerm>, Vec<ModelTerm>, SubsetEval)> =
                     None;
                 for cand in &candidates {
                     if current.contains(cand) {
@@ -2476,10 +2837,10 @@ pub fn reduce_model(
                     if check_visited && visited.contains(&trial) {
                         continue;
                     }
-                    if let Ok(trial_rep) = eval_type_iii(table, base_config, &trial) {
-                        if let Some(p_gain) = partial_f_p_for_addition(&cur_report, &trial_rep) {
+                    if let Ok(trial_eval) = ctx.eval_subset(&trial, false) {
+                        if let Some(p_gain) = partial_f_p_for_addition(cur_eval, &trial_eval) {
                             let n_add = added.len();
-                            let ss_res = trial_rep.residual_row.ss;
+                            let ss_res = trial_eval.ss_res;
                             let is_better = match &best {
                                 None => true,
                                 Some((bp, bn, bss, _, _, _)) => {
@@ -2489,12 +2850,12 @@ pub fn reduce_model(
                                 }
                             };
                             if is_better {
-                                best = Some((p_gain, n_add, ss_res, added, trial, trial_rep));
+                                best = Some((p_gain, n_add, ss_res, added, trial, trial_eval));
                             }
                         }
                     }
                 }
-                if let Some((p_gain, _, _, added, next, next_rep)) = best {
+                if let Some((p_gain, _, _, added, next, next_eval)) = best {
                     if p_gain < p_enter {
                         let lbls: Vec<String> =
                             added.iter().map(|t| t.label(&table.factors)).collect();
@@ -2504,12 +2865,13 @@ pub fn reduce_model(
                             action: ReductionAction::Added,
                             terms_affected: lbls,
                             criterion_value: p_gain,
-                            r_squared: next_rep.fit_stats.r_squared,
-                            adj_r_squared: next_rep.fit_stats.adj_r_squared,
-                            aicc: next_rep.fit_stats.aicc,
-                            bic: next_rep.fit_stats.bic,
+                            r_squared: next_eval.r_squared,
+                            adj_r_squared: next_eval.adj_r_squared,
+                            aicc: next_eval.aicc,
+                            bic: next_eval.bic,
                         });
                         *current = next.clone();
+                        *cur_eval = next_eval;
                         visited.insert(next);
                         return Ok(true);
                     }
@@ -2517,7 +2879,7 @@ pub fn reduce_model(
                 Ok(false)
             }
             SelectionCriterion::AICc | SelectionCriterion::BIC => {
-                let mut best: Option<(f64, usize, Vec<ModelTerm>, Vec<ModelTerm>, AnovaReport)> =
+                let mut best: Option<(f64, usize, Vec<ModelTerm>, Vec<ModelTerm>, SubsetEval)> =
                     None;
                 for cand in &candidates {
                     if current.contains(cand) {
@@ -2533,12 +2895,12 @@ pub fn reduce_model(
                     if check_visited && visited.contains(&trial) {
                         continue;
                     }
-                    if let Ok(trial_rep) = eval_type_iii(table, base_config, &trial) {
+                    if let Ok(trial_eval) = ctx.eval_subset(&trial, false) {
                         // Ignore aliased additions that contribute 0 model df
-                        if trial_rep.model_row.df <= cur_report.model_row.df {
+                        if trial_eval.df_model <= cur_eval.df_model {
                             continue;
                         }
-                        let score = score_for_criterion(&trial_rep, criterion);
+                        let score = score_for_criterion(&trial_eval, criterion);
                         let improves = if cur_score.is_infinite() {
                             score.is_finite()
                         } else {
@@ -2554,12 +2916,12 @@ pub fn reduce_model(
                                 }
                             };
                             if is_better {
-                                best = Some((score, n_add, added, trial, trial_rep));
+                                best = Some((score, n_add, added, trial, trial_eval));
                             }
                         }
                     }
                 }
-                if let Some((score, _, added, next, next_rep)) = best {
+                if let Some((score, _, added, next, next_eval)) = best {
                     let lbls: Vec<String> = added.iter().map(|t| t.label(&table.factors)).collect();
                     *step_no += 1;
                     steps.push(ReductionStep {
@@ -2567,12 +2929,13 @@ pub fn reduce_model(
                         action: ReductionAction::Added,
                         terms_affected: lbls,
                         criterion_value: score,
-                        r_squared: next_rep.fit_stats.r_squared,
-                        adj_r_squared: next_rep.fit_stats.adj_r_squared,
-                        aicc: next_rep.fit_stats.aicc,
-                        bic: next_rep.fit_stats.bic,
+                        r_squared: next_eval.r_squared,
+                        adj_r_squared: next_eval.adj_r_squared,
+                        aicc: next_eval.aicc,
+                        bic: next_eval.bic,
                     });
                     *current = next.clone();
+                    *cur_eval = next_eval;
                     visited.insert(next);
                     return Ok(true);
                 }
@@ -2584,26 +2947,51 @@ pub fn reduce_model(
     match method {
         SelectionMethod::Backward => {
             for _ in 0..max_iters {
-                if !try_backward_step(&mut current, &mut steps, &mut step_no, &mut visited, false)?
-                {
+                if !try_backward_step(
+                    &mut current,
+                    &mut cur_eval,
+                    &mut steps,
+                    &mut step_no,
+                    &mut visited,
+                    false,
+                )? {
                     break;
                 }
             }
         }
         SelectionMethod::Forward => {
             for _ in 0..max_iters {
-                if !try_forward_step(&mut current, &mut steps, &mut step_no, &mut visited, false)? {
+                if !try_forward_step(
+                    &mut current,
+                    &mut cur_eval,
+                    &mut steps,
+                    &mut step_no,
+                    &mut visited,
+                    false,
+                )? {
                     break;
                 }
             }
         }
         SelectionMethod::Stepwise => {
             for _ in 0..max_iters {
-                let added =
-                    try_forward_step(&mut current, &mut steps, &mut step_no, &mut visited, true)?;
+                let added = try_forward_step(
+                    &mut current,
+                    &mut cur_eval,
+                    &mut steps,
+                    &mut step_no,
+                    &mut visited,
+                    true,
+                )?;
                 let mut removed_any = false;
-                while try_backward_step(&mut current, &mut steps, &mut step_no, &mut visited, true)?
-                {
+                while try_backward_step(
+                    &mut current,
+                    &mut cur_eval,
+                    &mut steps,
+                    &mut step_no,
+                    &mut visited,
+                    true,
+                )? {
                     removed_any = true;
                     if step_no >= max_iters {
                         break;

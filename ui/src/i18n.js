@@ -17,7 +17,7 @@ const listeners = new Set();
 
 function readInitialLang() {
   try {
-    const saved = window.localStorage.getItem(STORAGE_KEY);
+    const saved = (window.localStorage.getItem(STORAGE_KEY) || '').trim().toLowerCase();
     if (VALID_LANGS.has(saved)) return saved;
   } catch {
     // Ignore storage access errors
@@ -30,6 +30,9 @@ function readInitialLang() {
 }
 
 let currentLang = typeof window !== 'undefined' ? readInitialLang() : 'en';
+if (typeof document !== 'undefined' && document.documentElement) {
+  document.documentElement.lang = currentLang;
+}
 
 export const DICTIONARY = {
   en: {
@@ -1062,9 +1065,10 @@ export function getLang() {
 }
 
 export function setLang(lang) {
-  const normalized = VALID_LANGS.has(lang) ? lang : 'en';
+  const candidate = typeof lang === 'string' ? lang.trim().toLowerCase() : '';
+  const normalized = VALID_LANGS.has(candidate) ? candidate : 'en';
   currentLang = normalized;
-  if (typeof document !== 'undefined') {
+  if (typeof document !== 'undefined' && document.documentElement) {
     document.documentElement.lang = normalized;
   }
   try {

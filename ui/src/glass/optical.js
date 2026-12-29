@@ -14,9 +14,14 @@
  * (--mx, --my, --specular-active) on hovered glass surfaces.
  */
 
+const DEFAULT_MAP_SIZE = 128;
+const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
+
 const STORAGE_KEYS = {
   theme: 'luminadoe.theme',
   glass: 'luminadoe.glassMode',
+  panelMap: 'luminadoe.snellMap.v2.panel.128',
+  pillMap: 'luminadoe.snellMap.v2.pill.128',
 };
 
 const VALID_MODES = new Set(['optical', 'balanced', 'flat']);
@@ -36,6 +41,8 @@ let pendingPointer = null;
 let rafId = 0;
 let pointerMoveHandler = null;
 let pointerLeaveHandler = null;
+let deferredMountId = 0;
+let deferredMountKind = null;
 
 function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
@@ -61,7 +68,8 @@ function roundedBoxInwardSdf(u, v, radius) {
 
 /**
  * Procedurally renders a convex-bevel Snell refraction displacement map
- * (256x256 PNG Data URI) onto an offscreen canvas.
+ * (128x128 PNG Data URI by default) onto an offscreen canvas using 4-way
+ * mirror symmetry about u = 0.5 and v = 0.5.
  *
  * Channel encoding:
  *   R = horizontal displacement (128 = 0, >128 = +x, <128 = -x)
@@ -69,7 +77,7 @@ function roundedBoxInwardSdf(u, v, radius) {
  *   Interior (d >= bevel) is strictly neutral 128 so center remains crystal clear.
  */
 export function generateRefractionMapDataUrl({
-  size = 256,
+  size = DEFAULT_MAP_SIZE,
   cornerRadius = 0.11,
   bevelWidth = 0.125,
   ior = 1.52,
@@ -80,27 +88,55 @@ export function generateRefractionMapDataUrl({
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
-  const ctx = canvas.getContext('2d');
+  // Software-backed context avoids GPU-to-CPU readback stalls during toDataURL('image/png')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return '';
 
   const img = ctx.createImageData(size, size);
   const data = img.data;
   const eps = 1.0 / size;
+  const half = Math.ceil(size / 2);
 
-  for (let py = 0; py < size; py++) {
+  // roundedBoxInwardSdf(u, v, radius) is strictly symmetric about u = 0.5 and v = 0.5.
+  // Compute only the top-left quadrant [0..half) x [0..half) and mirror to all 4 quadrants.
+  for (let py = 0; py < half; py++) {
     const v = (py + 0.5) / size;
-    for (let px = 0; px < size; px++) {
+    const my = size - 1 - py;
+    const rowTop = py * size;
+    const rowBot = my * size;
+
+    for (let px = 0; px < half; px++) {
       const u = (px + 0.5) / size;
-      const idx = (py * size + px) * 4;
+      const mx = size - 1 - px;
+
+      const i00 = (rowTop + px) * 4;
+      const i10 = (rowTop + mx) * 4;
+      const i01 = (rowBot + px) * 4;
+      const i11 = (rowBot + mx) * 4;
 
       const d = roundedBoxInwardSdf(u, v, cornerRadius);
 
       // Flat clear optical interior OR outside rounded corner -> neutral 128
       if (d <= 0 || d >= bevelWidth) {
-        data[idx] = 128;
-        data[idx + 1] = 128;
-        data[idx + 2] = 128;
-        data[idx + 3] = 255;
+        data[i00] = 128;
+        data[i00 + 1] = 128;
+        data[i00 + 2] = 128;
+        data[i00 + 3] = 255;
+
+        data[i10] = 128;
+        data[i10 + 1] = 128;
+        data[i10 + 2] = 128;
+        data[i10 + 3] = 255;
+
+        data[i01] = 128;
+        data[i01 + 1] = 128;
+        data[i01 + 2] = 128;
+        data[i01 + 3] = 255;
+
+        data[i11] = 128;
+        data[i11 + 1] = 128;
+        data[i11 + 2] = 128;
+        data[i11 + 3] = 255;
         continue;
       }
 
@@ -114,10 +150,25 @@ export function generateRefractionMapDataUrl({
       const gLen = Math.hypot(gx, gy);
 
       if (gLen < 1e-6) {
-        data[idx] = 128;
-        data[idx + 1] = 128;
-        data[idx + 2] = 128;
-        data[idx + 3] = 255;
+        data[i00] = 128;
+        data[i00 + 1] = 128;
+        data[i00 + 2] = 128;
+        data[i00 + 3] = 255;
+
+        data[i10] = 128;
+        data[i10 + 1] = 128;
+        data[i10 + 2] = 128;
+        data[i10 + 3] = 255;
+
+        data[i01] = 128;
+        data[i01 + 1] = 128;
+        data[i01 + 2] = 128;
+        data[i01 + 3] = 255;
+
+        data[i11] = 128;
+        data[i11 + 1] = 128;
+        data[i11 + 2] = 128;
+        data[i11 + 3] = 255;
         continue;
       }
 
@@ -146,10 +197,34 @@ export function generateRefractionMapDataUrl({
       const dx = clamp(nx * deflection, -1, 1);
       const dy = clamp(ny * deflection, -1, 1);
 
-      data[idx] = Math.round(128 + dx * 127);
-      data[idx + 1] = Math.round(128 + dy * 127);
-      data[idx + 2] = 128;
-      data[idx + 3] = 255;
+      const rPos = Math.round(128 + dx * 127);
+      const rNeg = Math.round(128 - dx * 127);
+      const gPos = Math.round(128 + dy * 127);
+      const gNeg = Math.round(128 - dy * 127);
+
+      // (px, py) -> (+dx, +dy)
+      data[i00] = rPos;
+      data[i00 + 1] = gPos;
+      data[i00 + 2] = 128;
+      data[i00 + 3] = 255;
+
+      // (mx, py) -> (-dx, +dy)
+      data[i10] = rNeg;
+      data[i10 + 1] = gPos;
+      data[i10 + 2] = 128;
+      data[i10 + 3] = 255;
+
+      // (px, my) -> (+dx, -dy)
+      data[i01] = rPos;
+      data[i01 + 1] = gNeg;
+      data[i01 + 2] = 128;
+      data[i01 + 3] = 255;
+
+      // (mx, my) -> (-dx, -dy)
+      data[i11] = rNeg;
+      data[i11 + 1] = gNeg;
+      data[i11 + 2] = 128;
+      data[i11 + 3] = 255;
     }
   }
 
@@ -161,30 +236,104 @@ export function generateRefractionMapDataUrl({
   }
 }
 
+function isValidPngDataUrl(value) {
+  return typeof value === 'string' && value.startsWith(PNG_DATA_URL_PREFIX);
+}
+
+function readCachedMapUrl(key) {
+  const cached = safeReadStorage(key);
+  return isValidPngDataUrl(cached) ? cached : '';
+}
+
+function hasCachedRefractionMaps() {
+  return Boolean(
+    readCachedMapUrl(STORAGE_KEYS.panelMap) &&
+    readCachedMapUrl(STORAGE_KEYS.pillMap)
+  );
+}
+
+function cancelScheduledMount() {
+  if (!deferredMountId) {
+    deferredMountKind = null;
+    return;
+  }
+  if (
+    deferredMountKind === 'idle' &&
+    typeof window !== 'undefined' &&
+    typeof window.cancelIdleCallback === 'function'
+  ) {
+    window.cancelIdleCallback(deferredMountId);
+  } else if (deferredMountKind === 'timeout') {
+    const clearFn =
+      typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+        ? window.clearTimeout.bind(window)
+        : clearTimeout;
+    clearFn(deferredMountId);
+  }
+  deferredMountId = 0;
+  deferredMountKind = null;
+}
+
+function scheduleOpticalSvgMount() {
+  cancelScheduledMount();
+  const run = () => {
+    deferredMountId = 0;
+    deferredMountKind = null;
+    if (!initialized) return;
+    mountOpticalSvgDefs();
+  };
+
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    deferredMountKind = 'idle';
+    deferredMountId = window.requestIdleCallback(run, { timeout: 150 });
+  } else if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    deferredMountKind = 'timeout';
+    deferredMountId = window.setTimeout(run, 0);
+  } else {
+    deferredMountKind = 'timeout';
+    deferredMountId = setTimeout(run, 0);
+  }
+}
+
 /**
  * Injects or refreshes <svg id="optical-defs"> with #liquid-refract and
  * #liquid-pill-refract filters backed by the procedural Snell PNG data URIs.
+ * Uses versioned localStorage cache when available unless forceRegenerate is true.
  */
-function mountOpticalSvgDefs() {
+function mountOpticalSvgDefs({ forceRegenerate = false } = {}) {
+  cancelScheduledMount();
   if (typeof document === 'undefined') return false;
 
-  const panelMapUrl = generateRefractionMapDataUrl({
-    size: 256,
-    cornerRadius: 0.11,
-    bevelWidth: 0.125,
-    ior: 1.52,
-    curvature: 1.85,
-    gain: 2.35,
-  });
+  let panelMapUrl = forceRegenerate ? '' : readCachedMapUrl(STORAGE_KEYS.panelMap);
+  let pillMapUrl = forceRegenerate ? '' : readCachedMapUrl(STORAGE_KEYS.pillMap);
 
-  const pillMapUrl = generateRefractionMapDataUrl({
-    size: 256,
-    cornerRadius: 0.44,
-    bevelWidth: 0.28,
-    ior: 1.48,
-    curvature: 1.55,
-    gain: 2.0,
-  });
+  if (!panelMapUrl) {
+    panelMapUrl = generateRefractionMapDataUrl({
+      size: DEFAULT_MAP_SIZE,
+      cornerRadius: 0.11,
+      bevelWidth: 0.125,
+      ior: 1.52,
+      curvature: 1.85,
+      gain: 2.35,
+    });
+    if (isValidPngDataUrl(panelMapUrl)) {
+      safeWriteStorage(STORAGE_KEYS.panelMap, panelMapUrl);
+    }
+  }
+
+  if (!pillMapUrl) {
+    pillMapUrl = generateRefractionMapDataUrl({
+      size: DEFAULT_MAP_SIZE,
+      cornerRadius: 0.44,
+      bevelWidth: 0.28,
+      ior: 1.48,
+      curvature: 1.55,
+      gain: 2.0,
+    });
+    if (isValidPngDataUrl(pillMapUrl)) {
+      safeWriteStorage(STORAGE_KEYS.pillMap, pillMapUrl);
+    }
+  }
 
   if (!panelMapUrl || !pillMapUrl) return false;
 
@@ -479,30 +628,41 @@ export function onGlassModeChange(cb) {
 
 /**
  * Initializes the Real-Optical Liquid Glass system:
- *  - Generates & mounts SVG Snell refraction displacement filters (#optical-defs)
+ *  - Mounts cached SVG Snell refraction displacement filters (#optical-defs)
+ *    synchronously on warm boot, or defers generation off the critical path on cold boot
  *  - Restores persisted theme & glass mode (defaults: "light" + "optical")
  *  - Installs rAF-throttled dynamic Fresnel specular highlight tracker
  */
 export function initOpticalGlass(options = {}) {
   const savedTheme = safeReadStorage(STORAGE_KEYS.theme);
   const savedGlass = safeReadStorage(STORAGE_KEYS.glass);
+  const docTheme =
+    typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : null;
+  const docGlass =
+    typeof document !== 'undefined' ? document.documentElement?.dataset?.glass : null;
 
   const initialTheme =
-    options.theme ||
+    (options.force && VALID_THEMES.has(options.theme) ? options.theme : null) ||
     (VALID_THEMES.has(savedTheme) ? savedTheme : null) ||
-    document.documentElement.dataset.theme ||
+    (VALID_THEMES.has(options.theme) ? options.theme : null) ||
+    (VALID_THEMES.has(docTheme) ? docTheme : null) ||
     'light';
 
   const initialGlass =
-    options.glassMode ||
+    (options.force && VALID_MODES.has(options.glassMode) ? options.glassMode : null) ||
     (VALID_MODES.has(savedGlass) ? savedGlass : null) ||
-    document.documentElement.dataset.glass ||
+    (VALID_MODES.has(options.glassMode) ? options.glassMode : null) ||
+    (VALID_MODES.has(docGlass) ? docGlass : null) ||
     'optical';
 
   if (!initialized) {
-    mountOpticalSvgDefs();
-    installFresnelTracker();
     initialized = true;
+    if (hasCachedRefractionMaps()) {
+      mountOpticalSvgDefs();
+    } else {
+      scheduleOpticalSvgMount();
+    }
+    installFresnelTracker();
   }
 
   setTheme(initialTheme);
@@ -515,11 +675,14 @@ export function initOpticalGlass(options = {}) {
     setGlassMode,
     onThemeChange,
     onGlassModeChange,
-    refreshMaps: mountOpticalSvgDefs,
+    refreshMaps: () => mountOpticalSvgDefs({ forceRegenerate: true }),
     destroy() {
+      cancelScheduledMount();
       uninstallFresnelTracker();
-      const defs = document.getElementById('optical-defs');
-      if (defs) defs.remove();
+      if (typeof document !== 'undefined') {
+        const defs = document.getElementById('optical-defs');
+        if (defs) defs.remove();
+      }
       initialized = false;
     },
   };
