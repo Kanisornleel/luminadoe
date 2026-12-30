@@ -7,7 +7,7 @@
  * Pure ES2022, zero external dependencies.
  */
 
-import api, { copyTableHtml } from '../api.js';
+import api, { copyTableHtml, createLatestRunner, isAbortError } from '../api.js';
 import { t, formatNum, formatPct } from '../i18n.js';
 import {
   renderContourPlot,
@@ -488,6 +488,7 @@ export function renderNumericalOpt(container, ctx) {
   const numFactorIndices = getNumericFactorIndices(design);
   let destroyed = false;
   let surface3dHandle = null;
+  let surface3dPairKey = null;
   let heldDebounceTimer = null;
   let gridRequestSeq = 0;
   let solveInFlight = false;
@@ -501,6 +502,7 @@ export function renderNumericalOpt(container, ctx) {
       }
       surface3dHandle = null;
     }
+    surface3dPairKey = null;
   };
 
   const syncAxisRoles = () => {
@@ -884,7 +886,8 @@ export function renderNumericalOpt(container, ctx) {
     }
   }
 
-  async function loadAndRenderDesirabilityGrid(tabHost, mode, preserveCamera = false) {
+  const desirabilityGridRunner = createLatestRunner(async ({ tabHost, mode, preserveCamera }, signal) => {
+    if (destroyed || signal?.aborted || st.activeTab !== mode) return;
     if (numFactorIndices.length < 2) {
       tabHost.innerHTML = `
         <div class="glass-card empty-state">
@@ -913,21 +916,24 @@ export function renderNumericalOpt(container, ctx) {
 
     try {
       const t0 = performance.now();
-      const grid = await api.desirabilityGrid({
-        table: design,
-        configs,
-        factor_goals,
-        response_goals,
-        factor_x: st.factorX,
-        factor_y: st.factorY,
-        held_values: ctx.state.heldValues,
-        res_x: st.gridRes,
-        res_y: st.gridRes,
-      });
+      const grid = await api.desirabilityGrid(
+        {
+          table: design,
+          configs,
+          factor_goals,
+          response_goals,
+          factor_x: st.factorX,
+          factor_y: st.factorY,
+          held_values: ctx.state.heldValues,
+          res_x: st.gridRes,
+          res_y: st.gridRes,
+        },
+        { signal }
+      );
       if (typeof ctx.recordLatency === 'function') {
         ctx.recordLatency(performance.now() - t0);
       }
-      if (destroyed || mySeq !== gridRequestSeq) return;
+      if (destroyed || signal?.aborted || mySeq !== gridRequestSeq || st.activeTab !== mode) return;
 
       st.lastDesirabilityGrid = grid;
 
@@ -954,6 +960,7 @@ export function renderNumericalOpt(container, ctx) {
         });
         attachChartToolbar(chartHost, svg, 'luminadoe_desirability_contour');
       } else {
+        const pairKey = `${st.factorX}:${st.factorY}`;
         const mapped3d = {
           x_values: grid.x_values,
           y_values: grid.y_values,
@@ -966,7 +973,7 @@ export function renderNumericalOpt(container, ctx) {
           design_points: [],
         };
 
-        if (surface3dHandle && preserveCamera) {
+        if (surface3dHandle && preserveCamera && surface3dPairKey === pairKey) {
           surface3dHandle.update(mapped3d, {
             colormap: st.colormap,
             theme: ctx.state.theme,
@@ -984,13 +991,20 @@ export function renderNumericalOpt(container, ctx) {
             showWireframe: st.showWireframe,
             showDesignPoints: false,
           });
+          surface3dPairKey = pairKey;
         }
       }
     } catch (err) {
-      if (!destroyed && mySeq === gridRequestSeq && chartHost) {
+      if (isAbortError(err) || signal?.aborted) return;
+      if (!destroyed && mySeq === gridRequestSeq && st.activeTab === mode && chartHost) {
         chartHost.innerHTML = `<div class="alert-critical"><span class="alert-icon">✖</span><div class="alert-body">${escapeHtml(err.message || 'Failed to compute desirability grid')}</div></div>`;
       }
     }
+  });
+
+  function loadAndRenderDesirabilityGrid(tabHost, mode, preserveCamera = false) {
+    if (destroyed) return;
+    desirabilityGridRunner({ tabHost, mode, preserveCamera });
   }
 
   function renderGridTabShell(tabHost, mode) {
@@ -1120,6 +1134,7 @@ export function renderNumericalOpt(container, ctx) {
   }
 
   function renderResults() {
+    desirabilityGridRunner.cancel();
     destroy3D();
     syncAxisRoles();
 
@@ -1425,7 +1440,7 @@ export function renderNumericalOpt(container, ctx) {
     }
   }
 
-  // Subscribe to Factors Tool changes for live 2D/3D Desirability re-slicing
+  // Subscribe to Factors Tool changes for live 2D/3D Desirability re-slicing (coalesced + AbortSignal)
   const unsubscribeHeld = ctx.onHeldValuesChange(() => {
     if (destroyed) return;
     if (st.activeTab !== 'contour' && st.activeTab !== 'surface3d') return;
@@ -1433,10 +1448,11 @@ export function renderNumericalOpt(container, ctx) {
     if (!tabHost) return;
     if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
     heldDebounceTimer = setTimeout(() => {
+      heldDebounceTimer = null;
       if (!destroyed && (st.activeTab === 'contour' || st.activeTab === 'surface3d')) {
         loadAndRenderDesirabilityGrid(tabHost, st.activeTab, st.activeTab === 'surface3d');
       }
-    }, 80);
+    }, 45);
   });
 
   renderCriteriaRows();
@@ -1444,7 +1460,11 @@ export function renderNumericalOpt(container, ctx) {
 
   return () => {
     destroyed = true;
-    if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
+    if (heldDebounceTimer) {
+      clearTimeout(heldDebounceTimer);
+      heldDebounceTimer = null;
+    }
+    desirabilityGridRunner.cancel();
     destroy3D();
     if (typeof unsubscribeHeld === 'function') unsubscribeHeld();
     if (typeof ctx.setAxisRoles === 'function') ctx.setAxisRoles({});
@@ -1707,7 +1727,8 @@ export function renderGraphicalOpt(container, ctx) {
     clickedCard.querySelector('#gopt-send-pt-pred')?.addEventListener('click', () => applyPt('pointPrediction'));
   }
 
-  async function computeAndRenderOverlay() {
+  const overlayRunner = createLatestRunner(async (_arg, signal) => {
+    if (destroyed || signal?.aborted) return;
     const { configs, validIndices } = buildFittableConfigs(design, ctx);
     if (configs.length === 0) {
       chartHost.innerHTML = `<div class="empty-state">No responses with sufficient data to plot overlay.</div>`;
@@ -1739,20 +1760,23 @@ export function renderGraphicalOpt(container, ctx) {
 
     try {
       const t0 = performance.now();
-      const overlay = await api.overlayGrid({
-        table: design,
-        configs,
-        criteria: activeCriteria,
-        factor_x: st.factorX,
-        factor_y: st.factorY,
-        held_values: ctx.state.heldValues,
-        res_x: st.resolution,
-        res_y: st.resolution,
-      });
+      const overlay = await api.overlayGrid(
+        {
+          table: design,
+          configs,
+          criteria: activeCriteria,
+          factor_x: st.factorX,
+          factor_y: st.factorY,
+          held_values: ctx.state.heldValues,
+          res_x: st.resolution,
+          res_y: st.resolution,
+        },
+        { signal }
+      );
       if (typeof ctx.recordLatency === 'function') {
         ctx.recordLatency(performance.now() - t0);
       }
-      if (destroyed || mySeq !== reqSeq) return;
+      if (destroyed || signal?.aborted || mySeq !== reqSeq) return;
 
       st.lastOverlay = overlay;
       st.lastSentCriteria = activeCriteria;
@@ -1790,11 +1814,17 @@ export function renderGraphicalOpt(container, ctx) {
       });
       attachChartToolbar(chartHost, svg, 'luminadoe_overlay_sweetspot');
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) return;
       if (!destroyed && mySeq === reqSeq) {
         chartHost.innerHTML = `<div class="alert-critical"><span class="alert-icon">✖</span><div class="alert-body">${escapeHtml(err.message || 'Overlay computation failed')}</div></div>`;
         ctx.toast(err.message || 'Overlay computation failed', 'error');
       }
     }
+  });
+
+  function computeAndRenderOverlay() {
+    if (destroyed) return;
+    overlayRunner();
   }
 
   renderBtn.addEventListener('click', () => computeAndRenderOverlay());
@@ -1878,8 +1908,9 @@ export function renderGraphicalOpt(container, ctx) {
     if (destroyed) return;
     if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
     heldDebounceTimer = setTimeout(() => {
+      heldDebounceTimer = null;
       if (!destroyed) computeAndRenderOverlay();
-    }, 85);
+    }, 45);
   });
 
   renderCriteriaTable();
@@ -1887,7 +1918,11 @@ export function renderGraphicalOpt(container, ctx) {
 
   return () => {
     destroyed = true;
-    if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
+    if (heldDebounceTimer) {
+      clearTimeout(heldDebounceTimer);
+      heldDebounceTimer = null;
+    }
+    overlayRunner.cancel();
     if (typeof unsubscribeHeld === 'function') unsubscribeHeld();
     if (typeof ctx.setAxisRoles === 'function') ctx.setAxisRoles({});
   };

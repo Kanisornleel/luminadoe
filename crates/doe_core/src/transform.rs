@@ -1,5 +1,7 @@
+use std::cell::RefCell;
+
 use crate::error::{DoeError, DoeResult};
-use crate::math::linalg::{fit_ols, Matrix};
+use crate::math::linalg::{Matrix, QrProjector};
 use crate::math::optim::brent_minimize;
 use crate::math::stats::chi2_inv;
 use crate::types::TransformSpec;
@@ -244,9 +246,24 @@ pub fn compute_box_cox(
             "Box-Cox requires at least 3 observations".into(),
         ));
     }
-    let shifted: Vec<f64> = raw_y.iter().map(|&y| y + constant_k).collect();
-    let min_val = shifted.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_val = shifted.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if x.rows != n {
+        return Err(DoeError::InvalidInput(format!(
+            "Design matrix rows ({}) != response length ({})",
+            x.rows, n
+        )));
+    }
+
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
+    for &y in raw_y {
+        let v = y + constant_k;
+        if v < min_val {
+            min_val = v;
+        }
+        if v > max_val {
+            max_val = v;
+        }
+    }
     if min_val <= 0.0 {
         return Err(DoeError::InvalidTransform(format!(
             "Box-Cox requires all y + k > 0 (min is {}). Increase constant k.",
@@ -254,20 +271,85 @@ pub fn compute_box_cox(
         )));
     }
 
-    // Geometric mean y_dot = exp(mean(ln(y + k)))
-    let mean_ln = shifted.iter().map(|v| v.ln()).sum::<f64>() / n as f64;
+    // Precompute ln(y + k) once and geometric mean y_dot = exp(mean(ln(y + k)))
+    let mut ln_shifted = Vec::with_capacity(n);
+    let mut sum_ln = 0.0_f64;
+    for &y in raw_y {
+        let lv = (y + constant_k).ln();
+        sum_ln += lv;
+        ln_shifted.push(lv);
+    }
+    let mean_ln = sum_ln / n as f64;
     let y_dot = mean_ln.exp();
 
+    // When X includes a unit intercept column, subtracting the constant
+    // (y_dot^lambda - 1) / (lambda * y_dot^(lambda - 1)) leaves SS_res algebraically identical
+    // while keeping z = y_dot * expm1(lambda * (ln(y+k) - mean_ln)) / lambda centered near 0,
+    // eliminating catastrophic cancellation at large negative lambda (where (y+k)^lambda << 1).
+    let has_unit_intercept = x.cols > 0 && (0..n).all(|i| x.get(i, 0) == 1.0);
+    let ln_centered: Vec<f64> = if has_unit_intercept {
+        ln_shifted.iter().map(|&lv| lv - mean_ln).collect()
+    } else {
+        Vec::new()
+    };
+
+    // Pre-factor design matrix X ONCE for the 121-point grid, Brent refinement, and CI bisections
+    let projector = QrProjector::new(x)?;
+    let df_res = projector.df_res();
+
+    struct BoxCoxScratch {
+        z_buf: Vec<f64>,
+        qr_scratch: Vec<f64>,
+    }
+    let scratch = RefCell::new(BoxCoxScratch {
+        z_buf: vec![0.0_f64; n],
+        qr_scratch: Vec::with_capacity(n),
+    });
+
     let eval_ln_ss = |lambda: f64| -> f64 {
-        let z: Vec<f64> = if lambda.abs() < 1e-6 {
-            shifted.iter().map(|&v| y_dot * v.ln()).collect()
+        let mut bufs = scratch.borrow_mut();
+        let BoxCoxScratch { z_buf, qr_scratch } = &mut *bufs;
+        if has_unit_intercept {
+            if lambda.abs() < 1e-6 {
+                for (z, &dl) in z_buf.iter_mut().zip(ln_centered.iter()) {
+                    *z = y_dot * dl;
+                }
+            } else {
+                let factor = y_dot / lambda;
+                if !factor.is_finite() {
+                    return f64::INFINITY;
+                }
+                for (z, &dl) in z_buf.iter_mut().zip(ln_centered.iter()) {
+                    let val = (lambda * dl).exp_m1() * factor;
+                    if !val.is_finite() {
+                        return f64::INFINITY;
+                    }
+                    *z = val;
+                }
+            }
+        } else if lambda.abs() < 1e-6 {
+            for (z, &ln_v) in z_buf.iter_mut().zip(ln_shifted.iter()) {
+                *z = y_dot * ln_v;
+            }
         } else {
-            let scale = lambda * y_dot.powf(lambda - 1.0);
-            shifted.iter().map(|&v| (v.powf(lambda) - 1.0) / scale).collect()
-        };
-        match fit_ols(x, &z) {
-            Ok(sol) => sol.ss_res.max(1e-30).ln(),
-            Err(_) => f64::INFINITY,
+            let scale = lambda * ((lambda - 1.0) * mean_ln).exp();
+            if !scale.is_finite() || scale == 0.0 {
+                return f64::INFINITY;
+            }
+            let inv_scale = 1.0 / scale;
+            for (z, &ln_v) in z_buf.iter_mut().zip(ln_shifted.iter()) {
+                let val = (lambda * ln_v).exp_m1() * inv_scale;
+                if !val.is_finite() {
+                    return f64::INFINITY;
+                }
+                *z = val;
+            }
+        }
+        let ss = projector.ss_res_with_scratch(z_buf, qr_scratch);
+        if ss.is_finite() {
+            ss.max(1e-30).ln()
+        } else {
+            f64::INFINITY
         }
     };
 
@@ -295,8 +377,6 @@ pub fn compute_box_cox(
     // Design-Expert 95% CI threshold: ln(SS_min) + chi2(1, 0.95) / n
     // More precisely from Box-Cox likelihood ratio: n * ln(SS / SS_min) <= chi2_0.95(1) -> ln(SS) <= ln(SS_min) + chi2 / n
     // (or using F(1, df_res) threshold: ln(SS_min) + ln(1 + F_crit / df_res))
-    let base_fit = fit_ols(x, &shifted)?;
-    let df_res = base_fit.df_res;
     let delta = if df_res > 0 {
         let f_crit = crate::math::stats::f_inv(0.95, 1.0, df_res as f64);
         (1.0 + f_crit / df_res as f64).ln()
@@ -384,3 +464,115 @@ fn find_box_cox_crossing<F: Fn(f64) -> f64>(
     }
     0.5 * (lo + hi)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::linalg::fit_ols;
+
+    /// Reference Box-Cox evaluation via direct `fit_ols` for parity verification.
+    fn ref_box_cox_ln_ss(x: &Matrix, raw_y: &[f64], constant_k: f64, lambda: f64) -> f64 {
+        let n = raw_y.len();
+        let shifted: Vec<f64> = raw_y.iter().map(|&y| y + constant_k).collect();
+        let mean_ln = shifted.iter().map(|v| v.ln()).sum::<f64>() / n as f64;
+        let y_dot = mean_ln.exp();
+        let z: Vec<f64> = if lambda.abs() < 1e-6 {
+            shifted.iter().map(|&v| y_dot * v.ln()).collect()
+        } else {
+            let scale = lambda * y_dot.powf(lambda - 1.0);
+            shifted.iter().map(|&v| (v.powf(lambda) - 1.0) / scale).collect()
+        };
+        fit_ols(x, &z).unwrap().ss_res.max(1e-30).ln()
+    }
+
+    #[test]
+    fn test_box_cox_one_shot_qr_parity_full_rank_no_intercept_and_rank_deficient() {
+        // 1. Full-rank 2-factor linear design with strong lognormal response (uniquely identifies lambda ~ 0)
+        let mut lin_rows = Vec::with_capacity(16);
+        let mut quad_rows = Vec::with_capacity(16);
+        let mut raw_y = Vec::with_capacity(16);
+        for i in 0..16 {
+            let t = i as f64;
+            let a = -1.0 + 2.0 * (i % 4) as f64 / 3.0;
+            let b = -1.0 + 2.0 * (i / 4) as f64 / 3.0;
+            lin_rows.push(vec![1.0, a, b]);
+            quad_rows.push(vec![1.0, a, b, a * b, a * a, b * b]);
+            let noise = 0.03 * (t * 1.73 + 0.4).sin();
+            raw_y.push((1.8 + 0.85 * a - 0.65 * b + noise).exp());
+        }
+        let x_lin = Matrix::from_rows(&lin_rows).unwrap();
+        let bc_lin = compute_box_cox(&x_lin, &raw_y, TransformSpec::None, 0.0).unwrap();
+        assert!(
+            bc_lin.best_lambda.abs() < 0.15,
+            "Expected best_lambda near 0, got {}",
+            bc_lin.best_lambda
+        );
+        assert_eq!(bc_lin.recommended_transform, TransformSpec::NaturalLog { k: 0.0 });
+        for (&lam, &got_ln_ss) in bc_lin.lambdas.iter().zip(bc_lin.ln_residuals.iter()) {
+            let ref_ln_ss = ref_box_cox_ln_ss(&x_lin, &raw_y, 0.0, lam);
+            let err = (got_ln_ss - ref_ln_ss).abs();
+            assert!(
+                err < 1e-10,
+                "linear Box-Cox mismatch at lambda={:.2}: got={:.15}, ref={:.15}, diff={:.3e}",
+                lam,
+                got_ln_ss,
+                ref_ln_ss,
+                err
+            );
+        }
+
+        // 2. Full-rank quadratic design matrix
+        let x_full = Matrix::from_rows(&quad_rows).unwrap();
+        let bc = compute_box_cox(&x_full, &raw_y, TransformSpec::None, 0.0).unwrap();
+        for (&lam, &got_ln_ss) in bc.lambdas.iter().zip(bc.ln_residuals.iter()) {
+            let ref_ln_ss = ref_box_cox_ln_ss(&x_full, &raw_y, 0.0, lam);
+            let err = (got_ln_ss - ref_ln_ss).abs();
+            assert!(
+                err < 1e-10,
+                "quadratic Box-Cox mismatch at lambda={:.2}: got={:.15}, ref={:.15}, diff={:.3e}",
+                lam,
+                got_ln_ss,
+                ref_ln_ss,
+                err
+            );
+        }
+
+        // 3. No-intercept design matrix (exercises uncentered branch)
+        let x_no_int = x_full.select_cols(&[1, 2, 3]);
+        let bc_no_int = compute_box_cox(&x_no_int, &raw_y, TransformSpec::None, 0.0).unwrap();
+        for (&lam, &got_ln_ss) in bc_no_int.lambdas.iter().zip(bc_no_int.ln_residuals.iter()) {
+            let ref_ln_ss = ref_box_cox_ln_ss(&x_no_int, &raw_y, 0.0, lam);
+            let err = (got_ln_ss - ref_ln_ss).abs();
+            assert!(
+                err < 1e-10,
+                "no-intercept Box-Cox mismatch at lambda={:.2}: got={:.15}, ref={:.15}, diff={:.3e}",
+                lam,
+                got_ln_ss,
+                ref_ln_ss,
+                err
+            );
+        }
+
+        // 4. Rank-deficient design matrix (exercises QrProjector SVD fallback inside Box-Cox)
+        let mut def_rows = Vec::with_capacity(16);
+        for r in &quad_rows {
+            // Add exact collinear column 2*A - 3*B and zero column
+            def_rows.push(vec![r[0], r[1], r[2], 2.0 * r[1] - 3.0 * r[2], 0.0]);
+        }
+        let x_def = Matrix::from_rows(&def_rows).unwrap();
+        let bc_def = compute_box_cox(&x_def, &raw_y, TransformSpec::None, 0.0).unwrap();
+        for (&lam, &got_ln_ss) in bc_def.lambdas.iter().zip(bc_def.ln_residuals.iter()) {
+            let ref_ln_ss = ref_box_cox_ln_ss(&x_def, &raw_y, 0.0, lam);
+            let err = (got_ln_ss - ref_ln_ss).abs();
+            assert!(
+                err < 1e-10,
+                "rank-deficient Box-Cox mismatch at lambda={:.2}: got={:.15}, ref={:.15}, diff={:.3e}",
+                lam,
+                got_ln_ss,
+                ref_ln_ss,
+                err
+            );
+        }
+    }
+}
+

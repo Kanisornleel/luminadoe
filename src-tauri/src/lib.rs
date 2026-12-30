@@ -29,6 +29,17 @@ pub fn dispatch_tauri_command(cmd: &str, payload_json: &str) -> String {
     override_health_mode_tauri(&raw)
 }
 
+/// Executes `dispatch_tauri_command` on Tauri's blocking worker pool so heavy statistical
+/// calculations and binary export encoding never block the WebView2 UI thread.
+async fn dispatch_tauri_command_async(cmd: String, payload_json: Option<String>) -> String {
+    let payload = payload_json.unwrap_or_else(|| "{}".to_string());
+    match tauri::async_runtime::spawn_blocking(move || dispatch_tauri_command(&cmd, &payload)).await
+    {
+        Ok(resp) => resp,
+        Err(err) => json_err(&format!("Background compute task failed: {err}")),
+    }
+}
+
 fn override_health_mode_tauri(raw_health_json: &str) -> String {
     if let Ok(mut root) = parse_json(raw_health_json) {
         if let Some(JsonValue::Object(entries)) = root.get_mut("data") {
@@ -104,54 +115,65 @@ fn detect_launch_file() -> Option<PathBuf> {
 /// Frontend usage:
 /// `window.__TAURI__.core.invoke("doe_invoke", { cmd: "analyze_anova", payloadJson: JSON.stringify(req) })`
 #[tauri::command]
-fn doe_invoke(cmd: String, payload_json: Option<String>) -> String {
-    let payload = payload_json.as_deref().unwrap_or("{}");
-    dispatch_tauri_command(&cmd, payload)
+async fn doe_invoke(cmd: String, payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async(cmd, payload_json).await
 }
 
 /// Returns and clears the `.doex` or `.dxpx` file passed as a Windows file-association launch argument.
 ///
 /// Returns `{ "ok": true, "data": null }` when launched normally without a project file, or
 /// `{ "ok": true, "data": { "format": "doex"|"dxpx", "filename": "...", "content": "..." } }`.
+///
+/// Note: Returns `Result<String, ()>` as required by Tauri v2 for `async fn` commands accepting
+/// borrowed `tauri::State<'_, T>`; all responses resolve with `Ok(json_envelope)`.
 #[tauri::command]
-fn take_launch_file(state: tauri::State<'_, LaunchFileState>) -> String {
+async fn take_launch_file(state: tauri::State<'_, LaunchFileState>) -> Result<String, ()> {
     let path_opt = match state.0.lock() {
         Ok(mut guard) => guard.take(),
-        Err(_) => return json_err("Failed to acquire launch file state lock."),
+        Err(_) => return Ok(json_err("Failed to acquire launch file state lock.")),
     };
 
     let Some(path) = path_opt else {
-        return json_ok(JsonValue::Null);
+        return Ok(json_ok(JsonValue::Null));
     };
 
     let Some(format) = supported_launch_format(&path) else {
-        return json_err("Unsupported launch file extension.");
+        return Ok(json_err("Unsupported launch file extension."));
     };
 
-    match fs::metadata(&path) {
-        Ok(meta) if meta.len() > MAX_LAUNCH_FILE_BYTES => {
-            return json_err("Launch file exceeds the 32 MiB safety limit.");
+    let resp = match tauri::async_runtime::spawn_blocking(move || {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_LAUNCH_FILE_BYTES => {
+                return json_err("Launch file exceeds the 32 MiB safety limit.");
+            }
+            Ok(_) => {}
+            Err(err) => return json_err(&format!("Failed to inspect launch file: {err}")),
         }
-        Ok(_) => {}
-        Err(err) => return json_err(&format!("Failed to inspect launch file: {err}")),
-    }
 
-    let content = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) => return json_err(&format!("Failed to read launch file as UTF-8: {err}")),
+        let content = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => return json_err(&format!("Failed to read launch file as UTF-8: {err}")),
+        };
+
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project")
+            .to_string();
+
+        json_ok(JsonValue::Object(vec![
+            ("format".to_string(), JsonValue::String(format.to_string())),
+            ("filename".to_string(), JsonValue::String(filename)),
+            ("content".to_string(), JsonValue::String(content)),
+        ]))
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => json_err(&format!("Launch file read task failed: {err}")),
     };
 
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("project")
-        .to_string();
-
-    json_ok(JsonValue::Object(vec![
-        ("format".to_string(), JsonValue::String(format.to_string())),
-        ("filename".to_string(), JsonValue::String(filename)),
-        ("content".to_string(), JsonValue::String(content)),
-    ]))
+    Ok(resp)
 }
 
 fn sanitize_export_filename(name: &str) -> String {
@@ -204,17 +226,26 @@ async fn save_export_file(
     base64_data: String,
 ) -> String {
     let safe_name = sanitize_export_filename(&filename);
-    let cleaned_b64 = match base64_data.split_once(";base64,") {
-        Some((_, tail)) => tail,
-        None => base64_data.as_str(),
+
+    let decode_res = tauri::async_runtime::spawn_blocking(move || {
+        let cleaned_b64 = match base64_data.split_once(";base64,") {
+            Some((_, tail)) => tail,
+            None => base64_data.as_str(),
+        };
+        let bytes = base64_decode(cleaned_b64)
+            .map_err(|err| format!("Invalid export payload: {err}"))?;
+        if bytes.len() > MAX_EXPORT_FILE_BYTES {
+            return Err("Export payload exceeds the 64 MiB safety limit.".to_string());
+        }
+        Ok::<Vec<u8>, String>(bytes)
+    })
+    .await;
+
+    let bytes = match decode_res {
+        Ok(Ok(b)) => b,
+        Ok(Err(msg)) => return json_err(&msg),
+        Err(err) => return json_err(&format!("Export decode task failed: {err}")),
     };
-    let bytes = match base64_decode(cleaned_b64) {
-        Ok(b) => b,
-        Err(err) => return json_err(&format!("Invalid export payload: {err}")),
-    };
-    if bytes.len() > MAX_EXPORT_FILE_BYTES {
-        return json_err("Export payload exceeds the 64 MiB safety limit.");
-    }
 
     let picked_res = tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app.dialog().file().set_file_name(&safe_name);
@@ -242,14 +273,24 @@ async fn save_export_file(
         Err(err) => return json_err(&format!("Invalid destination path: {err}")),
     };
 
-    if let Err(err) = fs::write(&dest, &bytes) {
-        return json_err(&format!("Failed to write file '{}': {err}", dest.display()));
-    }
+    let write_res = tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = fs::write(&dest, &bytes) {
+            return Err(format!("Failed to write file '{}': {err}", dest.display()));
+        }
+        Ok::<String, String>(dest.display().to_string())
+    })
+    .await;
+
+    let saved_path = match write_res {
+        Ok(Ok(path_str)) => path_str,
+        Ok(Err(msg)) => return json_err(&msg),
+        Err(err) => return json_err(&format!("File write task failed: {err}")),
+    };
 
     json_ok(JsonValue::Object(vec![
         ("saved".to_string(), JsonValue::Bool(true)),
         ("cancelled".to_string(), JsonValue::Bool(false)),
-        ("path".to_string(), JsonValue::String(dest.display().to_string())),
+        ("path".to_string(), JsonValue::String(saved_path)),
     ]))
 }
 
@@ -260,133 +301,118 @@ async fn save_export_file(
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
-fn list_samples(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("list_samples", payload_json.as_deref().unwrap_or("{}"))
+async fn list_samples(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("list_samples".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn load_sample(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("load_sample", payload_json.as_deref().unwrap_or("{}"))
+async fn load_sample(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("load_sample".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn generate_design(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("generate_design", payload_json.as_deref().unwrap_or("{}"))
+async fn generate_design(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("generate_design".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn generate_terms(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("generate_terms", payload_json.as_deref().unwrap_or("{}"))
+async fn generate_terms(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("generate_terms".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn evaluate_design(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("evaluate_design", payload_json.as_deref().unwrap_or("{}"))
+async fn evaluate_design(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("evaluate_design".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn fit_summary(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("fit_summary", payload_json.as_deref().unwrap_or("{}"))
+async fn fit_summary(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("fit_summary".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn analyze_anova(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("analyze_anova", payload_json.as_deref().unwrap_or("{}"))
+async fn analyze_anova(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("analyze_anova".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn factorial_effects(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("factorial_effects", payload_json.as_deref().unwrap_or("{}"))
+async fn factorial_effects(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("factorial_effects".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn reduce_model(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("reduce_model", payload_json.as_deref().unwrap_or("{}"))
+async fn reduce_model(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("reduce_model".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn post_hoc(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("post_hoc", payload_json.as_deref().unwrap_or("{}"))
+async fn post_hoc(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("post_hoc".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn compute_box_cox(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("compute_box_cox", payload_json.as_deref().unwrap_or("{}"))
+async fn compute_box_cox(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("compute_box_cox".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn compute_diagnostics(payload_json: Option<String>) -> String {
-    dispatch_tauri_command(
-        "compute_diagnostics",
-        payload_json.as_deref().unwrap_or("{}"),
-    )
+async fn compute_diagnostics(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("compute_diagnostics".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn model_graphs(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("model_graphs", payload_json.as_deref().unwrap_or("{}"))
+async fn model_graphs(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("model_graphs".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn point_prediction(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("point_prediction", payload_json.as_deref().unwrap_or("{}"))
+async fn point_prediction(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("point_prediction".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn evaluate_confirmation(payload_json: Option<String>) -> String {
-    dispatch_tauri_command(
-        "evaluate_confirmation",
-        payload_json.as_deref().unwrap_or("{}"),
-    )
+async fn evaluate_confirmation(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("evaluate_confirmation".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn numerical_optimization(payload_json: Option<String>) -> String {
-    dispatch_tauri_command(
-        "numerical_optimization",
-        payload_json.as_deref().unwrap_or("{}"),
-    )
+async fn numerical_optimization(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("numerical_optimization".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn desirability_grid(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("desirability_grid", payload_json.as_deref().unwrap_or("{}"))
+async fn desirability_grid(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("desirability_grid".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn overlay_grid(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("overlay_grid", payload_json.as_deref().unwrap_or("{}"))
+async fn overlay_grid(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("overlay_grid".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn import_text(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("import_text", payload_json.as_deref().unwrap_or("{}"))
+async fn import_text(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("import_text".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn export_text(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("export_text", payload_json.as_deref().unwrap_or("{}"))
+async fn export_text(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("export_text".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn import_xlsx_base64(payload_json: Option<String>) -> String {
-    dispatch_tauri_command(
-        "import_xlsx_base64",
-        payload_json.as_deref().unwrap_or("{}"),
-    )
+async fn import_xlsx_base64(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("import_xlsx_base64".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn export_binary_base64(payload_json: Option<String>) -> String {
-    dispatch_tauri_command(
-        "export_binary_base64",
-        payload_json.as_deref().unwrap_or("{}"),
-    )
+async fn export_binary_base64(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("export_binary_base64".to_string(), payload_json).await
 }
 
 #[tauri::command]
-fn health(payload_json: Option<String>) -> String {
-    dispatch_tauri_command("health", payload_json.as_deref().unwrap_or("{}"))
+async fn health(payload_json: Option<String>) -> String {
+    dispatch_tauri_command_async("health".to_string(), payload_json).await
 }
 
 /// Initializes and runs the LuminaDOE Tauri v2 desktop application.
@@ -435,7 +461,7 @@ mod tests {
 
     #[test]
     fn health_mode_is_overridden_to_tauri() {
-        let bridge_resp = r#"{"ok":true,"data":{"engine":"LuminaDOE doe_core","version":"0.1.1","mode":"bridge"}}"#;
+        let bridge_resp = r#"{"ok":true,"data":{"engine":"LuminaDOE doe_core","version":"0.1.2","mode":"bridge"}}"#;
         let tauri_resp = override_health_mode_tauri(bridge_resp);
         let parsed = parse_json(&tauri_resp).expect("valid JSON");
         assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
@@ -444,6 +470,20 @@ mod tests {
         assert_eq!(
             data.get("engine").and_then(|v| v.as_str()),
             Some("LuminaDOE doe_core")
+        );
+    }
+
+    #[test]
+    fn dispatch_tauri_command_returns_tauri_mode_on_health() {
+        let resp = dispatch_tauri_command("health", "{}");
+        let parsed = parse_json(&resp).expect("valid JSON");
+        assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            parsed
+                .get("data")
+                .and_then(|d| d.get("mode"))
+                .and_then(|v| v.as_str()),
+            Some("tauri")
         );
     }
 

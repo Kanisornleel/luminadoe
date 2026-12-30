@@ -130,24 +130,50 @@ impl Matrix {
         Ok(out)
     }
 
-    /// Quadratic form x^T * self * x for symmetric self.
-    pub fn quad_form(&self, x: &[f64]) -> DoeResult<f64> {
-        if self.rows != x.len() || self.cols != x.len() {
+    /// Fast quadratic form `x^T * self * x` exploiting symmetry of `self`:
+    /// `sum_i a_ii * x_i^2 + 2 * sum_{i < j} a_ij * x_i * x_j`, skipping zero `x_i`.
+    #[inline]
+    pub fn quad_form_sym(&self, x: &[f64]) -> DoeResult<f64> {
+        let n = x.len();
+        if self.rows != n || self.cols != n {
             return Err(DoeError::InvalidInput("Quadratic form dimension mismatch".into()));
         }
-        let mut total = 0.0;
-        for i in 0..self.rows {
+        let mut diag_sum = 0.0_f64;
+        let mut off_sum = 0.0_f64;
+        for i in 0..n {
             let xi = x[i];
             if xi == 0.0 {
                 continue;
             }
-            let mut inner = 0.0;
-            for j in 0..self.cols {
-                inner += self.get(i, j) * x[j];
+            let row = &self.data[i * n..(i + 1) * n];
+            diag_sum += row[i] * xi * xi;
+            let a_tail = &row[i + 1..n];
+            let x_tail = &x[i + 1..n];
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut a_chunks = a_tail.chunks_exact(4);
+            let mut x_chunks = x_tail.chunks_exact(4);
+            for (ac, xc) in a_chunks.by_ref().zip(x_chunks.by_ref()) {
+                s0 += ac[0] * xc[0];
+                s1 += ac[1] * xc[1];
+                s2 += ac[2] * xc[2];
+                s3 += ac[3] * xc[3];
             }
-            total += xi * inner;
+            let mut inner = (s0 + s1) + (s2 + s3);
+            for (&aij, &xj) in a_chunks.remainder().iter().zip(x_chunks.remainder().iter()) {
+                inner += aij * xj;
+            }
+            off_sum += xi * inner;
         }
-        Ok(total)
+        Ok(diag_sum + 2.0 * off_sum)
+    }
+
+    /// Quadratic form x^T * self * x for symmetric self.
+    #[inline]
+    pub fn quad_form(&self, x: &[f64]) -> DoeResult<f64> {
+        self.quad_form_sym(x)
     }
 
     pub fn select_cols(&self, indices: &[usize]) -> Self {
@@ -781,6 +807,302 @@ pub fn fit_ols_ss_only_cols(x: &Matrix, cols: &[usize], y: &[f64]) -> DoeResult<
     let sol = fit_ols_svd(&sub, y)?;
     Ok((sol.ss_res, sol.rank))
 }
+
+/// Verify both diagonal ratio and Frobenius 2-norm condition number bound `||R||_F * ||R^-1||_F`
+/// on column-major upper-triangular `R` stored in `col_data` (`m x p`, `m >= p > 0`).
+fn check_upper_r_well_conditioned(col_data: &[f64], m: usize, p: usize) -> bool {
+    let mut r_min = f64::INFINITY;
+    let mut r_max = 0.0_f64;
+    for i in 0..p {
+        let d = col_data[i * m + i].abs();
+        if !d.is_finite() {
+            return false;
+        }
+        if d < r_min {
+            r_min = d;
+        }
+        if d > r_max {
+            r_max = d;
+        }
+    }
+    if !(r_max.is_finite() && r_min.is_finite() && r_max > 0.0 && r_min > QR_COND_TOL * r_max) {
+        return false;
+    }
+
+    let mut r_frob_sq = 0.0_f64;
+    for j in 0..p {
+        let col_j = &col_data[j * m..j * m + j + 1];
+        for &val in col_j {
+            r_frob_sq += val * val;
+        }
+    }
+    if !r_frob_sq.is_finite() {
+        return false;
+    }
+
+    let mut row_i = vec![0.0_f64; p];
+    let mut r_inv_frob_sq = 0.0_f64;
+    for i in 0..p {
+        let inv_diag = 1.0 / col_data[i * m + i];
+        if !inv_diag.is_finite() {
+            return false;
+        }
+        row_i[i] = inv_diag;
+        r_inv_frob_sq += inv_diag * inv_diag;
+        for j in (i + 1)..p {
+            let col_j = &col_data[j * m..j * m + j + 1];
+            let mut sum = 0.0_f64;
+            for k in i..j {
+                sum += row_i[k] * col_j[k];
+            }
+            let val = -sum / col_j[j];
+            if !val.is_finite() {
+                return false;
+            }
+            row_i[j] = val;
+            r_inv_frob_sq += val * val;
+        }
+    }
+
+    let cond_bound = (r_frob_sq * r_inv_frob_sq).sqrt();
+    let dim = m.max(p) as f64;
+    cond_bound.is_finite() && cond_bound * dim * DEFAULT_RANK_TOL < 0.1
+}
+
+#[derive(Debug, Clone)]
+enum QrProjectorKind {
+    ZeroCols,
+    /// Full-rank well-conditioned Householder QR reflectors (`rank = p <= m`).
+    /// Each reflector `(k, beta, v_offset)` represents `H_k = I - beta * v * v^T`
+    /// acting on indices `k..m` with `v[0] = 1.0` and `v[1..] = v_packed[v_offset..v_offset + (m - k - 1)]`.
+    Householder {
+        p: usize,
+        reflectors: Vec<(usize, f64, usize)>,
+        v_packed: Vec<f64>,
+    },
+    /// Thin-SVD orthonormal column basis `U[:, 0..rank]` stored column-major (length `rank * m`),
+    /// used when `X` is rank-deficient, ill-conditioned, or wide (`rows < cols`).
+    SvdBasis {
+        rank: usize,
+        u_cols: Vec<f64>,
+    },
+}
+
+/// One-shot pre-factored orthogonal residual projector for a fixed design matrix `X`.
+///
+/// Factorizes `X` once (Householder QR on the full-rank well-conditioned fast-path,
+/// thin-SVD orthonormal basis fallback for rank-deficient, ill-conditioned, or wide matrices)
+/// so repeated evaluations of `SS_res(y) = ||(I - P_X) y||_2^2` (e.g. Box-Cox profile likelihood)
+/// run in `O(n p)` time with zero heap allocations and without catastrophic cancellation.
+#[derive(Debug, Clone)]
+pub struct QrProjector {
+    m: usize,
+    rank: usize,
+    kind: QrProjectorKind,
+}
+
+impl QrProjector {
+    /// Pre-factor design matrix `x` once for repeated residual sum-of-squares queries.
+    pub fn new(x: &Matrix) -> DoeResult<Self> {
+        let m = x.rows;
+        let p = x.cols;
+        if m == 0 {
+            return Err(DoeError::InsufficientData("Empty design matrix".into()));
+        }
+        if p == 0 {
+            return Ok(Self {
+                m,
+                rank: 0,
+                kind: QrProjectorKind::ZeroCols,
+            });
+        }
+
+        if m >= p {
+            let mut col_data = vec![0.0_f64; m * p];
+            for i in 0..m {
+                let row = &x.data[i * p..(i + 1) * p];
+                for j in 0..p {
+                    col_data[j * m + i] = row[j];
+                }
+            }
+
+            let packed_cap = p * m - (p * (p + 1)) / 2;
+            let mut reflectors: Vec<(usize, f64, usize)> = Vec::with_capacity(p);
+            let mut v_packed: Vec<f64> = Vec::with_capacity(packed_cap);
+
+            for k in 0..p {
+                let (left, right) = col_data.split_at_mut((k + 1) * m);
+                let col_k = &mut left[k * m..];
+
+                let x0 = col_k[k];
+                let mut sigma = 0.0_f64;
+                for &v in &col_k[k + 1..m] {
+                    sigma += v * v;
+                }
+                if sigma == 0.0 {
+                    continue;
+                }
+
+                let norm = x0.hypot(sigma.sqrt());
+                if norm == 0.0 || !norm.is_finite() {
+                    continue;
+                }
+
+                let alpha = if x0 >= 0.0 { -norm } else { norm };
+                let v0 = x0 - alpha;
+                if v0 == 0.0 || !v0.is_finite() {
+                    continue;
+                }
+                let inv_v0 = 1.0 / v0;
+                if !inv_v0.is_finite() {
+                    continue;
+                }
+                col_k[k] = alpha;
+
+                let v_offset = v_packed.len();
+                let mut u_tail_sq = 0.0_f64;
+                for &vi in &col_k[k + 1..m] {
+                    let ui = vi * inv_v0;
+                    u_tail_sq += ui * ui;
+                    v_packed.push(ui);
+                }
+                let beta = 2.0 / (1.0 + u_tail_sq);
+                if !beta.is_finite() {
+                    v_packed.truncate(v_offset);
+                    continue;
+                }
+                reflectors.push((k, beta, v_offset));
+
+                let v_tail = &v_packed[v_offset..];
+                for col_j in right.chunks_exact_mut(m) {
+                    let mut d = col_j[k];
+                    for (&vi, &aj) in v_tail.iter().zip(col_j[k + 1..m].iter()) {
+                        d += vi * aj;
+                    }
+                    let s = beta * d;
+                    col_j[k] -= s;
+                    for (&vi, aj) in v_tail.iter().zip(col_j[k + 1..m].iter_mut()) {
+                        *aj -= s * vi;
+                    }
+                }
+            }
+
+            if check_upper_r_well_conditioned(&col_data, m, p) {
+                return Ok(Self {
+                    m,
+                    rank: p,
+                    kind: QrProjectorKind::Householder {
+                        p,
+                        reflectors,
+                        v_packed,
+                    },
+                });
+            }
+        }
+
+        // Fallback: thin SVD orthonormal column basis U[:, 0..rank]
+        let svd = Svd::decompose(x);
+        let rank = svd.rank(DEFAULT_RANK_TOL);
+        let mut u_cols = Vec::with_capacity(rank * m);
+        for k in 0..rank {
+            for i in 0..m {
+                u_cols.push(svd.u.get(i, k));
+            }
+        }
+        Ok(Self {
+            m,
+            rank,
+            kind: QrProjectorKind::SvdBasis { rank, u_cols },
+        })
+    }
+
+    /// Numerical rank of the design matrix `X`.
+    #[inline]
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Residual degrees of freedom `n - rank(X)`.
+    #[inline]
+    pub fn df_res(&self) -> usize {
+        self.m.saturating_sub(self.rank)
+    }
+
+    /// Number of observations (rows of `X`).
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.m
+    }
+
+    /// Compute cancellation-free residual sum of squares `SS_res(y) = ||(I - P_X) y||_2^2`
+    /// reusing caller-owned `scratch` buffer with zero heap allocations once sized to `n`.
+    pub fn ss_res_with_scratch(&self, y: &[f64], scratch: &mut Vec<f64>) -> f64 {
+        assert_eq!(
+            y.len(),
+            self.m,
+            "QrProjector response length ({}) != design matrix rows ({})",
+            y.len(),
+            self.m
+        );
+        match &self.kind {
+            QrProjectorKind::ZeroCols => y.iter().map(|&v| v * v).sum(),
+            QrProjectorKind::Householder {
+                p,
+                reflectors,
+                v_packed,
+            } => {
+                let m = self.m;
+                scratch.clear();
+                scratch.extend_from_slice(y);
+                for &(k, beta, v_offset) in reflectors {
+                    let tail_len = m - k - 1;
+                    let v_tail = &v_packed[v_offset..v_offset + tail_len];
+                    let y0 = scratch[k];
+                    let mut d = y0;
+                    for (&vi, &yi) in v_tail.iter().zip(scratch[k + 1..m].iter()) {
+                        d += vi * yi;
+                    }
+                    let s = beta * d;
+                    scratch[k] = y0 - s;
+                    for (&vi, yi) in v_tail.iter().zip(scratch[k + 1..m].iter_mut()) {
+                        *yi -= s * vi;
+                    }
+                }
+                scratch[*p..m].iter().map(|&v| v * v).sum()
+            }
+            QrProjectorKind::SvdBasis { rank, u_cols } => {
+                let m = self.m;
+                let r = *rank;
+                if r == 0 {
+                    return y.iter().map(|&v| v * v).sum();
+                }
+                scratch.clear();
+                scratch.extend_from_slice(y);
+                // Two-pass orthogonal projection eliminates cancellation even when R^2 -> 1.
+                for _ in 0..2 {
+                    for k in 0..r {
+                        let u_k = &u_cols[k * m..(k + 1) * m];
+                        let mut c = 0.0_f64;
+                        for (&ui, &ri) in u_k.iter().zip(scratch.iter()) {
+                            c += ui * ri;
+                        }
+                        for (&ui, ri) in u_k.iter().zip(scratch.iter_mut()) {
+                            *ri -= c * ui;
+                        }
+                    }
+                }
+                scratch.iter().map(|&v| v * v).sum()
+            }
+        }
+    }
+
+    /// Compute cancellation-free residual sum of squares `SS_res(y) = ||(I - P_X) y||_2^2`.
+    pub fn ss_res(&self, y: &[f64]) -> f64 {
+        let mut scratch = Vec::with_capacity(self.m);
+        self.ss_res_with_scratch(y, &mut scratch)
+    }
+}
+
 
 /// Return the linearly independent column indices (original indices from `cols`) in order
 /// using the exact same two-pass Modified Gram-Schmidt criterion as `detect_column_aliases`,
@@ -1416,5 +1738,364 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_qr_projector_parity_full_rank_high_r2_rank_deficient_and_wide() {
+        // 1. Full-rank 6-factor Half-CCD matrix (50 x 28) + reusable scratch buffer
+        let (table_ccd, quad_terms) = build_six_factor_half_ccd();
+        let enc_ccd = build_design_matrix(&table_ccd, &quad_terms, Some(0), false, false).unwrap();
+        let y_ccd: Vec<f64> = enc_ccd
+            .active_row_indices
+            .iter()
+            .map(|&idx| table_ccd.rows[idx].responses[0].unwrap())
+            .collect();
+        let proj_ccd = QrProjector::new(&enc_ccd.x).unwrap();
+        let sol_ccd = fit_ols(&enc_ccd.x, &y_ccd).unwrap();
+        assert_eq!(proj_ccd.rank(), sol_ccd.rank);
+        assert_eq!(proj_ccd.df_res(), sol_ccd.df_res);
+        assert_eq!(proj_ccd.rows(), enc_ccd.x.rows);
+
+        let mut scratch = Vec::with_capacity(enc_ccd.x.rows);
+        let ss_ccd = proj_ccd.ss_res_with_scratch(&y_ccd, &mut scratch);
+        let cap_after_first = scratch.capacity();
+        assert!(
+            rel_or_abs_err(ss_ccd, sol_ccd.ss_res) < 1e-12,
+            "6F-CCD QrProjector ss_res={} vs fit_ols={}",
+            ss_ccd,
+            sol_ccd.ss_res
+        );
+        // Verify repeated calls with different responses reuse scratch without reallocating
+        let y_ccd_sq: Vec<f64> = y_ccd.iter().map(|&v| v * v).collect();
+        let ss_ccd_sq = proj_ccd.ss_res_with_scratch(&y_ccd_sq, &mut scratch);
+        assert_eq!(scratch.capacity(), cap_after_first);
+        let sol_ccd_sq = fit_ols(&enc_ccd.x, &y_ccd_sq).unwrap();
+        assert!(rel_or_abs_err(ss_ccd_sq, sol_ccd_sq.ss_res) < 1e-12);
+
+        // 2. High-R^2 cancellation stress test (R^2 = 0.999999 and R^2 = 0.99999999)
+        // Build y = X * beta_true + scale * e_perp where e_perp is orthogonal to col(X)
+        let mut rows_hi = Vec::with_capacity(24);
+        for i in 0..24 {
+            let t = i as f64;
+            let a = -1.2 + 0.105 * t + 0.15 * (t * 0.7).sin();
+            let b = 0.9 * (t * 0.43).cos() - 0.3 * a;
+            rows_hi.push(vec![1.0, a, b, a * b, a * a, b * b]);
+        }
+        let x_hi = Matrix::from_rows(&rows_hi).unwrap();
+        let proj_hi = QrProjector::new(&x_hi).unwrap();
+        let beta_true = [500.0, 45.0, -32.0, 18.0, -25.0, 14.0];
+        let signal = x_hi.mul_vec(&beta_true).unwrap();
+        // Construct an exact orthogonal residual vector using fit_ols residuals of a raw noise vector
+        let raw_noise: Vec<f64> = (0..24).map(|i| ((i as f64) * 2.17 + 0.3).sin()).collect();
+        let e_perp = fit_ols(&x_hi, &raw_noise).unwrap().residuals;
+        let e_perp_norm = dot(&e_perp, &e_perp).sqrt();
+        let sig_norm = dot(&signal, &signal).sqrt();
+
+        for &noise_ratio in &[1e-3_f64, 1e-4_f64] {
+            // noise_ratio = 1e-3 => R^2 ~ 0.999999; 1e-4 => R^2 ~ 0.99999999
+            let scale = (sig_norm * noise_ratio) / e_perp_norm;
+            let y_hi: Vec<f64> = signal
+                .iter()
+                .zip(e_perp.iter())
+                .map(|(&s, &e)| s + scale * e)
+                .collect();
+            let exact_ss = (scale * e_perp_norm) * (scale * e_perp_norm);
+            let got_ss = proj_hi.ss_res(&y_hi);
+            let fit_ss = fit_ols(&x_hi, &y_hi).unwrap().ss_res;
+            let rel_exact = (got_ss - exact_ss).abs() / exact_ss;
+            let rel_fit = (got_ss - fit_ss).abs() / exact_ss;
+            assert!(
+                rel_exact < 1e-10,
+                "high-R^2 (ratio={:e}) QrProjector cancellation: got={:e} exact={:e} rel={:e}",
+                noise_ratio,
+                got_ss,
+                exact_ss,
+                rel_exact
+            );
+            assert!(
+                rel_fit < 1e-10,
+                "high-R^2 (ratio={:e}) QrProjector vs fit_ols: got={:e} fit={:e} rel={:e}",
+                noise_ratio,
+                got_ss,
+                fit_ss,
+                rel_fit
+            );
+        }
+
+        // 3. Rank-deficient tall matrix (12 x 5, true rank = 3) including high-R^2 response
+        let mut rows_def = Vec::with_capacity(12);
+        let mut y_def = Vec::with_capacity(12);
+        let mut y_def_hi = Vec::with_capacity(12);
+        for i in 0..12 {
+            let a = -1.0 + 2.0 * (i as f64) / 11.0;
+            let b = ((i as f64) * 0.8).cos();
+            rows_def.push(vec![1.0, a, b, 2.0 * a - 3.0 * b, 0.0]);
+            let noise = ((i as f64) * 1.9).sin();
+            y_def.push(7.0 + 1.5 * a - 2.0 * b + 0.3 * noise);
+            y_def_hi.push(1000.0 + 250.0 * a - 180.0 * b + 1e-3 * noise);
+        }
+        let x_def = Matrix::from_rows(&rows_def).unwrap();
+        let proj_def = QrProjector::new(&x_def).unwrap();
+        let sol_def = fit_ols(&x_def, &y_def).unwrap();
+        assert_eq!(proj_def.rank(), 3);
+        assert_eq!(proj_def.df_res(), 9);
+        assert!(rel_or_abs_err(proj_def.ss_res(&y_def), sol_def.ss_res) < 1e-12);
+        let sol_def_hi = fit_ols(&x_def, &y_def_hi).unwrap();
+        assert!(rel_or_abs_err(proj_def.ss_res(&y_def_hi), sol_def_hi.ss_res) < 1e-12);
+
+        // 4. Near-singular ill-conditioned matrix (10 x 3, triggers SVD fallback)
+        let mut rows_ill = Vec::with_capacity(10);
+        let mut y_ill = Vec::with_capacity(10);
+        for i in 0..10 {
+            let a = -1.0 + 2.0 * (i as f64) / 9.0;
+            let b = a + 1e-12 * ((i as f64) * 1.7).sin();
+            rows_ill.push(vec![1.0, a, b]);
+            y_ill.push(3.0 + 4.0 * a + 0.2 * ((i as f64) * 0.9).cos());
+        }
+        let x_ill = Matrix::from_rows(&rows_ill).unwrap();
+        let proj_ill = QrProjector::new(&x_ill).unwrap();
+        let sol_ill = fit_ols(&x_ill, &y_ill).unwrap();
+        assert_eq!(proj_ill.rank(), sol_ill.rank);
+        assert_eq!(proj_ill.df_res(), sol_ill.df_res);
+        assert!(rel_or_abs_err(proj_ill.ss_res(&y_ill), sol_ill.ss_res) < 1e-12);
+
+        // 5. Wide underdetermined matrices (6 x 10 full row rank + 6 x 10 row-rank-deficient)
+        let mut rows_wide = Vec::with_capacity(6);
+        let mut y_wide = Vec::with_capacity(6);
+        for i in 0..6 {
+            let t = (i + 1) as f64;
+            rows_wide.push((0..10).map(|j| (t * (j as f64 + 0.5)).sin()).collect());
+            y_wide.push(5.0 + 2.0 * t);
+        }
+        let x_wide = Matrix::from_rows(&rows_wide).unwrap();
+        let proj_wide = QrProjector::new(&x_wide).unwrap();
+        let sol_wide = fit_ols(&x_wide, &y_wide).unwrap();
+        assert_eq!(proj_wide.rank(), sol_wide.rank);
+        assert_eq!(proj_wide.df_res(), sol_wide.df_res);
+        assert!(rel_or_abs_err(proj_wide.ss_res(&y_wide), sol_wide.ss_res) < 1e-12);
+
+        // Row-rank-deficient wide matrix (6 x 10, rank = 4, df_res = 2 -> non-zero ss_res)
+        let mut rows_wide_def = rows_wide.clone();
+        for j in 0..10 {
+            rows_wide_def[4][j] = rows_wide_def[0][j] + 2.0 * rows_wide_def[1][j];
+            rows_wide_def[5][j] = rows_wide_def[2][j] - rows_wide_def[3][j];
+        }
+        let x_wide_def = Matrix::from_rows(&rows_wide_def).unwrap();
+        let proj_wide_def = QrProjector::new(&x_wide_def).unwrap();
+        let sol_wide_def = fit_ols(&x_wide_def, &y_wide).unwrap();
+        assert_eq!(proj_wide_def.rank(), 4);
+        assert_eq!(proj_wide_def.df_res(), 2);
+        assert!(sol_wide_def.ss_res > 1.0);
+        assert!(rel_or_abs_err(proj_wide_def.ss_res(&y_wide), sol_wide_def.ss_res) < 1e-12);
+
+        // 6. Square saturated matrix (16 x 16) + zero-column matrix + empty matrix error
+        let mut rows_sq = Vec::with_capacity(16);
+        let mut y_sq = Vec::with_capacity(16);
+        for mask in 0..16usize {
+            let a = if (mask & 1) != 0 { 1.0 } else { -1.0 };
+            let b = if (mask & 2) != 0 { 1.0 } else { -1.0 };
+            let c = if (mask & 4) != 0 { 1.0 } else { -1.0 };
+            let d = if (mask & 8) != 0 { 1.0 } else { -1.0 };
+            rows_sq.push(vec![
+                1.0, a, b, c, d, a * b, a * c, a * d, b * c, b * d, c * d, a * b * c, a * b * d,
+                a * c * d, b * c * d, a * b * c * d,
+            ]);
+            y_sq.push(20.0 + 3.0 * a - 1.5 * b + 0.4 * (mask as f64));
+        }
+        let x_sq = Matrix::from_rows(&rows_sq).unwrap();
+        let proj_sq = QrProjector::new(&x_sq).unwrap();
+        assert_eq!(proj_sq.rank(), 16);
+        assert_eq!(proj_sq.df_res(), 0);
+        assert!(proj_sq.ss_res(&y_sq) < 1e-24);
+
+        let x_zero = Matrix::zeros(y_ccd.len(), 0);
+        let proj_zero = QrProjector::new(&x_zero).unwrap();
+        assert_eq!(proj_zero.rank(), 0);
+        assert_eq!(proj_zero.df_res(), y_ccd.len());
+        let expected_y2: f64 = y_ccd.iter().map(|v| v * v).sum();
+        assert!(rel_or_abs_err(proj_zero.ss_res(&y_ccd), expected_y2) < 1e-14);
+
+        assert!(QrProjector::new(&Matrix::zeros(0, 3)).is_err());
+    }
+
+    #[test]
+    fn test_quad_form_sym_matches_dense_quadratic_form() {
+        for n in [1usize, 2, 3, 4, 5, 7, 13, 28] {
+            let mut a = Matrix::zeros(n, n);
+            for i in 0..n {
+                for j in i..n {
+                    let val = if i == j {
+                        (i + 2) as f64 * 0.75
+                    } else {
+                        ((i * 7 + j * 13) as f64).sin() * 0.35
+                    };
+                    a.set(i, j, val);
+                    a.set(j, i, val);
+                }
+            }
+            // Dense vector
+            let x_dense: Vec<f64> = (0..n).map(|i| ((i as f64) * 1.13 - 0.7).cos()).collect();
+            // Sparse vector with zeros
+            let x_sparse: Vec<f64> = (0..n)
+                .map(|i| if i % 3 == 0 { 0.0 } else { (i as f64) * 0.4 - 1.2 })
+                .collect();
+
+            for x in [&x_dense, &x_sparse] {
+                let mut naive = 0.0_f64;
+                for i in 0..n {
+                    for j in 0..n {
+                        naive += x[i] * a.get(i, j) * x[j];
+                    }
+                }
+                let got = a.quad_form_sym(x).unwrap();
+                assert!(
+                    rel_or_abs_err(got, naive) < 1e-13,
+                    "quad_form_sym mismatch for n={}: got={:.15e} naive={:.15e}",
+                    n,
+                    got,
+                    naive
+                );
+                assert_eq!(got, a.quad_form(x).unwrap());
+            }
+        }
+        assert!(Matrix::identity(3).quad_form_sym(&[1.0, 2.0]).is_err());
+    }
+
+    #[test]
+    fn test_six_factor_half_ccd_box_cox_eval_and_surface_performance() {
+        let (table, quad_terms) = build_six_factor_half_ccd();
+        let cfg = AnalysisConfig::new(0, quad_terms.clone());
+        let enc = build_design_matrix(&table, &quad_terms, Some(0), true, false).unwrap();
+        let raw_y: Vec<f64> = enc
+            .active_row_indices
+            .iter()
+            .map(|&idx| table.rows[idx].responses[0].unwrap())
+            .collect();
+
+        // Warmup + median-of-5 Box-Cox
+        let _ = crate::transform::compute_box_cox(
+            &enc.x,
+            &raw_y,
+            crate::types::TransformSpec::None,
+            0.0,
+        )
+        .unwrap();
+        let mut bc_times = Vec::with_capacity(5);
+        let mut bc_res = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let bc = crate::transform::compute_box_cox(
+                &enc.x,
+                &raw_y,
+                crate::types::TransformSpec::None,
+                0.0,
+            )
+            .unwrap();
+            bc_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            bc_res = Some(bc);
+        }
+        bc_times.sort_by(|a, b| a.total_cmp(b));
+        let bc = bc_res.unwrap();
+
+        // Warmup + median-of-5 Diagnostics
+        let _ = crate::diagnostics::compute_diagnostics(&table, &cfg).unwrap();
+        let mut diag_times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = crate::diagnostics::compute_diagnostics(&table, &cfg).unwrap();
+            diag_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        diag_times.sort_by(|a, b| a.total_cmp(b));
+
+        // Warmup + median-of-5 Evaluation (5000 FDS + 31x31 SE)
+        let mut eval_req = crate::evaluation::EvaluationRequest::new(quad_terms.clone());
+        eval_req.fds_samples = 5000;
+        eval_req.se_grid_resolution = 31;
+        let _ = crate::evaluation::evaluate_design(&table, &eval_req).unwrap();
+        let mut eval_times = Vec::with_capacity(5);
+        let mut eval_res = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let rep = crate::evaluation::evaluate_design(&table, &eval_req).unwrap();
+            eval_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            eval_res = Some(rep);
+        }
+        eval_times.sort_by(|a, b| a.total_cmp(b));
+        let eval_rep = eval_res.unwrap();
+
+        // Warmup + median-of-5 Surface Grid (35x35)
+        let model = crate::prediction::FittedResponseModel::fit(&table, &cfg).unwrap();
+        let held = model.default_held_values();
+        let _ = model.surface_grid(0, 1, &held, 35, 35).unwrap();
+        let mut surf_times = Vec::with_capacity(5);
+        let mut surf_res = None;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let sg = model.surface_grid(0, 1, &held, 35, 35).unwrap();
+            surf_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            surf_res = Some(sg);
+        }
+        surf_times.sort_by(|a, b| a.total_cmp(b));
+        let sg = surf_res.unwrap();
+
+        // Exact numerical parity checks against pre-optimization golden values
+        assert!(rel_or_abs_err(bc.min_ln_residual, 0.693590901283090) < 1e-12);
+        assert!(rel_or_abs_err(bc.ci_low, 0.765171995216397) < 1e-11);
+        assert!(rel_or_abs_err(bc.ci_high, 1.539705910509239) < 1e-11);
+        assert!(rel_or_abs_err(bc.ln_residuals[60], 1.782697729162061) < 1e-12);
+        assert!(rel_or_abs_err(bc.ln_residuals[120], 2.241364817342338) < 1e-12);
+
+        assert!(rel_or_abs_err(eval_rep.condition_number, 7.658084568510681) < 1e-13);
+        assert!(rel_or_abs_err(eval_rep.d_efficiency_log_det, 102.733100155348936) < 1e-13);
+        assert!(rel_or_abs_err(eval_rep.fds.min_se, 0.388639828570470) < 1e-13);
+        assert!(rel_or_abs_err(eval_rep.fds.median_se, 0.414678600366365) < 1e-13);
+        assert!(rel_or_abs_err(eval_rep.fds.se_at_80pct, 0.453359273614671) < 1e-13);
+        assert!(rel_or_abs_err(eval_rep.fds.max_se, 0.641381589259170) < 1e-13);
+        assert!(rel_or_abs_err(eval_rep.fds.mean_se, 0.426374123632168) < 1e-13);
+        let se_grid = eval_rep.se_grid.as_ref().unwrap();
+        assert!(rel_or_abs_err(se_grid.se_min, 0.388639854022229) < 1e-13);
+        assert!(rel_or_abs_err(se_grid.se_max, 0.416486577603143) < 1e-13);
+        assert!(rel_or_abs_err(se_grid.se_grid[15][15], 0.407250484913844) < 1e-13);
+
+        assert!(rel_or_abs_err(sg.z_min, 68.161902018184250) < 1e-13);
+        assert!(rel_or_abs_err(sg.z_max, 83.904186692371781) < 1e-13);
+        assert!(rel_or_abs_err(sg.z_grid[0][0], 78.880111511366366) < 1e-13);
+        assert!(rel_or_abs_err(sg.z_grid[17][17], 79.942703234455550) < 1e-13);
+        assert!(rel_or_abs_err(sg.z_grid[34][34], 81.524128854196604) < 1e-13);
+
+        println!(
+            "[6F-CCD v0.1.2] Box-Cox={:.3} ms | Diagnostics={:.3} ms | Eval(5000 FDS+31x31 SE)={:.3} ms | Surface(35x35)={:.3} ms",
+            bc_times[2], diag_times[2], eval_times[2], surf_times[2]
+        );
+        println!(
+            "[6F-CCD BC parity] best_lambda={:.15} min_ln_res={:.15} ci=[{:.15}, {:.15}] ln_res[0]={:.15}",
+            bc.best_lambda, bc.min_ln_residual, bc.ci_low, bc.ci_high, bc.ln_residuals[0]
+        );
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                bc_times[2] < 5.0,
+                "6F-CCD Box-Cox took {:.3} ms in release mode",
+                bc_times[2]
+            );
+            assert!(
+                diag_times[2] < 8.0,
+                "6F-CCD Diagnostics took {:.3} ms in release mode",
+                diag_times[2]
+            );
+            assert!(
+                eval_times[2] < 15.0,
+                "6F-CCD Evaluation took {:.3} ms in release mode",
+                eval_times[2]
+            );
+            assert!(
+                surf_times[2] < 3.5,
+                "6F-CCD Surface Grid took {:.3} ms in release mode",
+                surf_times[2]
+            );
+        }
+    }
 }
+
+
 

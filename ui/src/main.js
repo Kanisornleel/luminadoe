@@ -19,6 +19,7 @@ import api, {
   fileToText,
   fileToBase64,
   getTransportMode,
+  isLoadedSample,
   isTauri,
   takeLaunchFile,
 } from './api.js';
@@ -386,6 +387,88 @@ function openModal({ title, bodyEl, footerEl, size = '' }) {
 }
 
 /* ==========================================================================
+   Auto-Save Draft & Recovery (`localStorage`)
+   ========================================================================== */
+
+const AUTOSAVE_STORAGE_KEY = 'luminadoe.autosave.v1';
+const AUTOSAVE_MAX_CHARS = 512 * 1024;
+const AUTOSAVE_DEBOUNCE_MS = 600;
+let autosaveTimer = null;
+
+function writeAutosaveDraftNow() {
+  if (!state.design || typeof state.design !== 'object') return false;
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    const payload = {
+      version: 1,
+      savedAt: Date.now(),
+      design: state.design,
+      analyses: Array.isArray(state.analyses) ? state.analyses : [],
+      activeNode: state.activeNode,
+      activeResponseIdx: state.activeResponseIdx,
+    };
+    const json = JSON.stringify(payload);
+    if (json.length > AUTOSAVE_MAX_CHARS) {
+      return false;
+    }
+    window.localStorage.setItem(AUTOSAVE_STORAGE_KEY, json);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleAutosaveDraft() {
+  if (autosaveTimer) clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => {
+    autosaveTimer = null;
+    writeAutosaveDraftNow();
+  }, AUTOSAVE_DEBOUNCE_MS);
+}
+
+function flushAutosaveDraft() {
+  if (!autosaveTimer) return;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  writeAutosaveDraftNow();
+}
+
+function clearAutosaveDraft() {
+  if (autosaveTimer) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+  }
+  try {
+    window.localStorage?.removeItem(AUTOSAVE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readAutosaveDraft() {
+  try {
+    const raw = window.localStorage?.getItem(AUTOSAVE_STORAGE_KEY);
+    if (!raw || raw.length > AUTOSAVE_MAX_CHARS) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return null;
+    const d = parsed.design;
+    if (!d || typeof d !== 'object') return null;
+    if (!Array.isArray(d.factors) || !Array.isArray(d.rows)) return null;
+    const analyses = Array.isArray(parsed.analyses) ? parsed.analyses : null;
+    return {
+      version: 1,
+      savedAt: Number.isFinite(Number(parsed.savedAt)) ? Number(parsed.savedAt) : null,
+      design: d,
+      analyses,
+      activeNode: typeof parsed.activeNode === 'string' ? parsed.activeNode : null,
+      activeResponseIdx: Number.isInteger(parsed.activeResponseIdx) ? parsed.activeResponseIdx : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* ==========================================================================
    Shared App Context (`ctx`) Implementation
    ========================================================================== */
 
@@ -416,6 +499,7 @@ function setAnalysisConfig(respIdx, cfg) {
   state.analyses[idx] = normalizeAnalysisConfig(cfg, idx, fallbackTerms, design);
   delete state.anovaCache[idx];
   renderNavTree();
+  scheduleAutosaveDraft();
 }
 
 async function setDesign(table, optionalAnalyses = null) {
@@ -537,6 +621,16 @@ function updateDesign(mutatorFn) {
   renderNavTree();
   renderDock();
   renderStatusBar();
+  scheduleAutosaveDraft();
+}
+
+async function setUserDesign(table, optionalAnalyses = null) {
+  await setDesign(table, optionalAnalyses);
+  if (isLoadedSample(table)) {
+    clearAutosaveDraft();
+  } else {
+    scheduleAutosaveDraft();
+  }
 }
 
 function setHeldValues(vals) {
@@ -617,7 +711,7 @@ function teardownStageView() {
 function createStageCtx() {
   return {
     state,
-    setDesign,
+    setDesign: setUserDesign,
     updateDesign,
     getAnalysisConfig,
     setAnalysisConfig,
@@ -639,7 +733,7 @@ function createStageCtx() {
 function createDockCtx() {
   return {
     state,
-    setDesign,
+    setDesign: setUserDesign,
     updateDesign,
     getAnalysisConfig,
     setAnalysisConfig,
@@ -1042,6 +1136,7 @@ function openDelimitedImportModal({ fileName, formatHint, textContent, base64Con
       }
       recordLatency(performance.now() - t0);
       await setDesign(res.design, res.analyses || []);
+      scheduleAutosaveDraft();
       close();
       navigate('sheet');
       toast(`Imported "${res.design.name}" (${res.design.rows.length} runs).`, 'good');
@@ -1064,6 +1159,7 @@ async function handleImportFile(file) {
       const res = await api.importText({ format: 'doex', content, name });
       recordLatency(performance.now() - t0);
       await setDesign(res.design, res.analyses || []);
+      scheduleAutosaveDraft();
       navigate('sheet');
       toast(`Opened LuminaDOE project "${res.design.name}".`, 'good');
       return;
@@ -1075,6 +1171,7 @@ async function handleImportFile(file) {
       const res = await api.importText({ format: 'dxpx', content, name });
       recordLatency(performance.now() - t0);
       await setDesign(res.design, res.analyses || []);
+      scheduleAutosaveDraft();
       navigate('sheet');
       toast(`Imported Design-Expert file "${res.design.name}" (${res.design.rows.length} runs).`, 'good');
       return;
@@ -1121,6 +1218,7 @@ async function loadBuiltInSample(sampleId, openTarget = 'analysis') {
     const t0 = performance.now();
     const table = await api.loadSample(sampleId);
     recordLatency(performance.now() - t0);
+    clearAutosaveDraft();
     await setDesign(table);
     if (openTarget === 'analysis' && (table.responses || []).length > 0) {
       navigate('analysis', { responseIdx: 0, analysisTab: 'anova' });
@@ -1174,7 +1272,7 @@ function renderHealthPill() {
     <span class="status-dot online"></span>
     <span class="health-pill-label">Rust doe_core · ${modeLbl}</span>
   `;
-  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.1'} (${modeLbl})`;
+  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.2'} (${modeLbl})`;
 }
 
 function renderRibbonLabels() {
@@ -1657,6 +1755,9 @@ function mountShell() {
       toggleTheme();
     }
   });
+
+  // Flush any pending debounced autosave draft if the window closes or reloads immediately after an edit
+  window.addEventListener('pagehide', flushAutosaveDraft);
 }
 
 function openQuickStartHelpModal() {
@@ -1672,7 +1773,7 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.1)</div>
+            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.2)</div>
             <div class="alert-body">คำนวณ Type III ANOVA, Box-Cox, Auto Reduction + Hierarchy, Tukey HSD, WebGL2 3D Surface และ Multi-Response Desirability เทียบเท่ามาตรฐาน Design-Expert โดยข้อมูลไม่ถูกส่งออกนอกเครื่อง</div>
           </div>
         </div>
@@ -1702,7 +1803,7 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.1)</div>
+            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.2)</div>
             <div class="alert-body">Design-Expert-parity Type III ANOVA, Box-Cox transforms, hierarchical auto model reduction, Tukey HSD post-hoc, WebGL2 3D response surfaces, and Derringer-Suich multi-response optimization.</div>
           </div>
         </div>
@@ -1882,7 +1983,37 @@ async function bootstrap() {
     toast(err?.message || 'Could not open associated project file.', 'warn');
   }
 
-  // 5. Auto-load Montgomery Ex. 11.1 Chemical Process CCD & open directly on Analysis -> R1: Yield -> ANOVA
+  // 5. Restore auto-saved local draft if present (empty localStorage falls through to default sample)
+  const draft = readAutosaveDraft();
+  if (draft) {
+    try {
+      const savedAnalyses =
+        Array.isArray(draft.analyses) && draft.analyses.length > 0 ? draft.analyses : null;
+      await setDesign(draft.design, savedAnalyses);
+      const responses = Array.isArray(draft.design.responses) ? draft.design.responses : [];
+      if (responses.length > 0) {
+        const clampedRespIdx = Math.max(
+          0,
+          Math.min(responses.length - 1, Number(draft.activeResponseIdx) || 0)
+        );
+        navigate('analysis', { responseIdx: clampedRespIdx, analysisTab: 'anova' });
+      } else {
+        navigate('sheet');
+      }
+      const draftName = draft.design.name ? `: ${draft.design.name}` : '';
+      toast(
+        state.lang === 'th'
+          ? `กู้คืนงานที่แก้ไขค้างไว้โดยอัตโนมัติ${draftName}`
+          : `Restored unsaved draft${draftName}`,
+        'info'
+      );
+      return;
+    } catch {
+      clearAutosaveDraft();
+    }
+  }
+
+  // 6. Auto-load Montgomery Ex. 11.1 Chemical Process CCD & open directly on Analysis -> R1: Yield -> ANOVA
   try {
     const t0 = performance.now();
     const table = await api.loadSample('montgomery_ccd_chemical');

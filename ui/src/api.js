@@ -29,6 +29,111 @@ export class DoeApiError extends Error {
   }
 }
 
+function createAbortError(message = 'Aborted') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err) {
+  return Boolean(err && err.name === 'AbortError');
+}
+
+/**
+ * Ensures at most 1 in-flight async task at a time and coalesces rapid calls
+ * while busy into a single latest pending execution.
+ *
+ * When a newer call arrives while a previous task is in-flight, the previous
+ * AbortController is aborted immediately and `AbortError` rejections are
+ * suppressed cleanly. Call `.cancel()` during view teardown to abort any
+ * active request and discard queued work.
+ */
+export function createLatestRunner(taskFn) {
+  if (typeof taskFn !== 'function') {
+    throw new TypeError('createLatestRunner requires a task function');
+  }
+
+  let inFlight = false;
+  let activeController = null;
+  let hasPending = false;
+  let pendingArgs;
+  let drainPromise = null;
+
+  async function drain() {
+    inFlight = true;
+    let lastResult;
+    try {
+      while (hasPending) {
+        const args = pendingArgs;
+        hasPending = false;
+        pendingArgs = undefined;
+
+        const controller = new AbortController();
+        activeController = controller;
+
+        try {
+          lastResult = await taskFn(args, controller.signal);
+        } catch (err) {
+          if (!isAbortError(err) && !controller.signal.aborted) {
+            throw err;
+          }
+        } finally {
+          if (activeController === controller) {
+            activeController = null;
+          }
+        }
+      }
+      return lastResult;
+    } finally {
+      inFlight = false;
+      activeController = null;
+      drainPromise = null;
+      if (hasPending) {
+        drainPromise = drain();
+      }
+    }
+  }
+
+  function run(args) {
+    pendingArgs = args;
+    hasPending = true;
+
+    if (inFlight) {
+      if (activeController && !activeController.signal.aborted) {
+        activeController.abort();
+      }
+      return drainPromise;
+    }
+
+    drainPromise = drain();
+    return drainPromise;
+  }
+
+  function cancel() {
+    hasPending = false;
+    pendingArgs = undefined;
+    if (activeController && !activeController.signal.aborted) {
+      activeController.abort();
+    }
+  }
+
+  run.run = run;
+  run.cancel = cancel;
+  Object.defineProperty(run, 'isRunning', {
+    get() {
+      return inFlight;
+    },
+  });
+
+  return run;
+}
+
+const loadedSampleObjects = new WeakSet();
+
+export function isLoadedSample(obj) {
+  return Boolean(obj && typeof obj === 'object' && loadedSampleObjects.has(obj));
+}
+
 export function isTauri() {
   return (
     typeof window !== 'undefined' &&
@@ -87,8 +192,14 @@ function parseEnvelope(raw, cmd) {
 /**
  * Invokes any LuminaDOE backend command uniformly across Tauri v2 IPC and
  * the pure-Rust HTTP `doe_bridge` server.
+ * Supports optional `{ signal }` AbortSignal cancellation.
  */
-export async function invoke(cmd, payload = {}) {
+export async function invoke(cmd, payload = {}, options = {}) {
+  const signal = options && typeof options === 'object' ? options.signal : undefined;
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const safePayload = payload === undefined || payload === null ? {} : payload;
   const payloadJson = JSON.stringify(safePayload);
 
@@ -98,12 +209,18 @@ export async function invoke(cmd, payload = {}) {
     try {
       raw = await tauriInvoke('doe_invoke', { cmd, payloadJson });
     } catch (primaryErr) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       const msg = String(primaryErr && primaryErr.message ? primaryErr.message : primaryErr);
       // Graceful fallback if a Tauri build registers named commands instead of doe_invoke
       if (/unknown command|not found/i.test(msg)) {
         try {
           raw = await tauriInvoke(cmd, { payloadJson });
         } catch (fallbackErr) {
+          if (signal?.aborted) {
+            throw createAbortError();
+          }
           throw new DoeApiError(
             String(fallbackErr && fallbackErr.message ? fallbackErr.message : fallbackErr),
             cmd,
@@ -114,6 +231,9 @@ export async function invoke(cmd, payload = {}) {
       } else {
         throw new DoeApiError(msg, cmd, null, primaryErr);
       }
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
     }
     return parseEnvelope(raw, cmd);
   }
@@ -129,8 +249,12 @@ export async function invoke(cmd, payload = {}) {
         Accept: 'application/json',
       },
       body: payloadJson,
+      signal,
     });
   } catch (netErr) {
+    if (isAbortError(netErr) || signal?.aborted) {
+      throw createAbortError(netErr?.message || 'Aborted');
+    }
     throw new DoeApiError(
       `Unable to reach LuminaDOE engine (${url}): ${netErr.message || netErr}`,
       cmd,
@@ -139,7 +263,25 @@ export async function invoke(cmd, payload = {}) {
     );
   }
 
-  const text = await res.text();
+  let text;
+  try {
+    text = await res.text();
+  } catch (readErr) {
+    if (isAbortError(readErr) || signal?.aborted) {
+      throw createAbortError(readErr?.message || 'Aborted');
+    }
+    throw new DoeApiError(
+      `Failed reading response from "${cmd}": ${readErr.message || readErr}`,
+      cmd,
+      res.status,
+      readErr
+    );
+  }
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   if (!res.ok) {
     // Try extracting structured { ok: false, error } even on 4xx/5xx responses
     try {
@@ -175,12 +317,16 @@ export const api = {
     return invoke('list_samples', {});
   },
 
-  loadSample(sampleIdOrPayload) {
+  async loadSample(sampleIdOrPayload) {
     const payload =
       typeof sampleIdOrPayload === 'string'
         ? { sample_id: sampleIdOrPayload }
         : sampleIdOrPayload;
-    return invoke('load_sample', payload);
+    const res = await invoke('load_sample', payload);
+    if (res && typeof res === 'object') {
+      loadedSampleObjects.add(res);
+    }
+    return res;
   },
 
   // 3-4. Design generation & model term generation
@@ -192,16 +338,16 @@ export const api = {
     return invoke('generate_design', payload);
   },
 
-  generateTerms(factorsOrPayload, order) {
-    const payload = Array.isArray(factorsOrPayload)
-      ? { factors: factorsOrPayload, order }
-      : factorsOrPayload;
-    return invoke('generate_terms', payload);
+  generateTerms(factorsOrPayload, orderOrOpts, opts) {
+    if (Array.isArray(factorsOrPayload)) {
+      return invoke('generate_terms', { factors: factorsOrPayload, order: orderOrOpts }, opts);
+    }
+    return invoke('generate_terms', factorsOrPayload, orderOrOpts);
   },
 
   // 5. Design evaluation (Power, VIF, Aliases, Color Map, FDS, SE Grid)
-  evaluateDesign(payload) {
-    return invoke('evaluate_design', payload);
+  evaluateDesign(payload, opts) {
+    return invoke('evaluate_design', payload, opts);
   },
 
   // 6-10. Fit summary, ANOVA, Factorial effects, Model reduction, Post-hoc
@@ -239,8 +385,8 @@ export const api = {
   },
 
   // 13. Model Graphs (OneFactor, Interaction, Perturbation, Cube, Surface)
-  modelGraphs(payload) {
-    return invoke('model_graphs', payload);
+  modelGraphs(payload, opts) {
+    return invoke('model_graphs', payload, opts);
   },
 
   // 14-15. Post-Analysis (Point Prediction & Confirmation)
@@ -257,12 +403,12 @@ export const api = {
     return invoke('numerical_optimization', payload);
   },
 
-  desirabilityGrid(payload) {
-    return invoke('desirability_grid', payload);
+  desirabilityGrid(payload, opts) {
+    return invoke('desirability_grid', payload, opts);
   },
 
-  overlayGrid(payload) {
-    return invoke('overlay_grid', payload);
+  overlayGrid(payload, opts) {
+    return invoke('overlay_grid', payload, opts);
   },
 
   // 19-22. File I/O (Text & Binary OOXML Base64)

@@ -14,7 +14,7 @@
  *     }
  */
 
-import { api, copyTableHtml } from '../api.js';
+import { api, copyTableHtml, createLatestRunner, isAbortError } from '../api.js';
 import { t, getLang, formatNum, formatPct } from '../i18n.js';
 import {
   renderColorMap,
@@ -248,6 +248,7 @@ export function renderEvaluation(container, ctx) {
   let evalReqSeq = 0;
   let lastReport = null;
   let lastTerms = [];
+  let lastTermsOrder = null;
   let lastError = null;
   let surface3d = null;
   let surface3dHostEl = null;
@@ -440,8 +441,8 @@ export function renderEvaluation(container, ctx) {
       inPlaceSeUpdate &&
       prefs.activeSubTab === 'se_graphs' &&
       lastReport?.se_grid &&
-      surface3dHostEl &&
-      bodyEl.contains(surface3dHostEl)
+      ((surface3dHostEl && bodyEl.contains(surface3dHostEl)) ||
+        (seContourHostEl && bodyEl.contains(seContourHostEl)))
     ) {
       updateSeGraphsInPlace();
       return;
@@ -1044,42 +1045,51 @@ export function renderEvaluation(container, ctx) {
   }
 
   // -------------------------------------------------------------------------
-  // Backend Evaluation Runner
+  // Backend Evaluation Runner (Coalesced + AbortSignal)
   // -------------------------------------------------------------------------
 
-  async function runEvaluation({ inPlaceSeUpdate = false, fastFds = false } = {}) {
-    if (destroyed) return;
+  const evalRunner = createLatestRunner(async ({ inPlaceSeUpdate = false, fastFds = false } = {}, signal) => {
+    if (destroyed || signal?.aborted) return;
     const seq = ++evalReqSeq;
     const runBtn = headerEl.querySelector('[data-action="run-eval"]');
     if (runBtn && !inPlaceSeUpdate) runBtn.disabled = true;
     setStatus(`<span class="glass-pill"><span class="loading-spinner"></span> ${esc(t('common.loading'))}</span>`);
 
     try {
-      const termRes = await api.generateTerms({
-        factors: design.factors,
-        order: prefs.order,
-      });
-      if (destroyed || seq !== evalReqSeq) return;
-      lastTerms = termRes?.terms || [];
+      if (!inPlaceSeUpdate || lastTermsOrder !== prefs.order || lastTerms.length === 0) {
+        const termRes = await api.generateTerms(
+          {
+            factors: design.factors,
+            order: prefs.order,
+          },
+          { signal }
+        );
+        if (destroyed || signal?.aborted || seq !== evalReqSeq) return;
+        lastTerms = termRes?.terms || [];
+        lastTermsOrder = prefs.order;
+      }
 
       const seGridFactors =
         numIndices.length >= 2 && prefs.factorXIdx !== null && prefs.factorYIdx !== null && prefs.factorXIdx !== prefs.factorYIdx
           ? [prefs.factorXIdx, prefs.factorYIdx]
           : null;
 
-      const report = await api.evaluateDesign({
-        table: design,
-        terms: lastTerms,
-        include_blocks: prefs.includeBlocks,
-        alpha: prefs.alpha,
-        signal_to_noise: prefs.signalToNoise,
-        fds_samples: fastFds ? Math.min(prefs.fdsSamples, 500) : prefs.fdsSamples,
-        se_grid_factors: seGridFactors,
-        se_grid_resolution: 29,
-        held_values: getHeldValues(ctx, design),
-      });
+      const report = await api.evaluateDesign(
+        {
+          table: design,
+          terms: lastTerms,
+          include_blocks: prefs.includeBlocks,
+          alpha: prefs.alpha,
+          signal_to_noise: prefs.signalToNoise,
+          fds_samples: fastFds ? Math.min(prefs.fdsSamples, 500) : prefs.fdsSamples,
+          se_grid_factors: seGridFactors,
+          se_grid_resolution: 29,
+          held_values: getHeldValues(ctx, design),
+        },
+        { signal }
+      );
 
-      if (destroyed || seq !== evalReqSeq) return;
+      if (destroyed || signal?.aborted || seq !== evalReqSeq) return;
       lastReport = report;
       lastError = null;
       if (runBtn) runBtn.disabled = false;
@@ -1092,12 +1102,17 @@ export function renderEvaluation(container, ctx) {
       );
       renderSubTab(inPlaceSeUpdate);
     } catch (err) {
-      if (destroyed || seq !== evalReqSeq) return;
+      if (isAbortError(err) || signal?.aborted || destroyed || seq !== evalReqSeq) return;
       if (runBtn) runBtn.disabled = false;
       lastError = String(err?.message || err);
       setStatus(`<span class="glass-badge badge-critical">Error</span>`);
       renderSubTab(false);
     }
+  });
+
+  function runEvaluation(opts = {}) {
+    if (destroyed) return;
+    evalRunner(opts);
   }
 
   // -------------------------------------------------------------------------
@@ -1206,8 +1221,10 @@ export function renderEvaluation(container, ctx) {
           if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
           heldDebounceTimer = setTimeout(() => {
             heldDebounceTimer = null;
-            runEvaluation({ inPlaceSeUpdate: true, fastFds: true });
-          }, 80);
+            if (!destroyed && prefs.activeSubTab === 'se_graphs') {
+              runEvaluation({ inPlaceSeUpdate: true, fastFds: true });
+            }
+          }, 45);
         })
       : null;
 
@@ -1233,8 +1250,15 @@ export function renderEvaluation(container, ctx) {
   // Teardown cleanup function returned to shell
   return function cleanupEvaluation() {
     destroyed = true;
-    if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
-    if (snrDebounce) clearTimeout(snrDebounce);
+    if (heldDebounceTimer) {
+      clearTimeout(heldDebounceTimer);
+      heldDebounceTimer = null;
+    }
+    if (snrDebounce) {
+      clearTimeout(snrDebounce);
+      snrDebounce = null;
+    }
+    evalRunner.cancel();
     if (typeof unsubHeld === 'function') {
       try {
         unsubHeld();

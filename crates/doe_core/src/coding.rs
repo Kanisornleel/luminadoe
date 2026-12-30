@@ -281,6 +281,406 @@ pub fn encode_prediction_row(
     Ok(row)
 }
 
+#[derive(Debug, Clone)]
+enum FactorEncoderMeta {
+    Numeric {
+        name: String,
+        mid: f64,
+        inv_half_range: f64,
+    },
+    Categoric {
+        name: String,
+        levels: Vec<String>,
+        num_contrasts: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ColOp {
+    Linear(usize),
+    Quadratic(usize),
+    Interaction2(usize, usize),
+    General {
+        num_start: u32,
+        num_len: u16,
+        cat_start: u32,
+        cat_len: u16,
+    },
+}
+
+/// Precompiled zero-allocation encoder for prediction rows matching `encode_prediction_row`.
+///
+/// Precomputes numeric factor `(mid, inv_half_range)`, categoric level lookup metadata, and a
+/// flattened term-expansion plan so repeatedly encoding FDS, SE-surface, and 3D surface-grid
+/// rows performs zero heap allocations and zero `String` operations in the inner loop.
+#[derive(Debug, Clone)]
+pub struct PredictionRowEncoder {
+    factors: Vec<FactorEncoderMeta>,
+    /// Indices and level counts `(factor_idx, num_levels)` for categoric factors.
+    cat_factors: Vec<(usize, usize)>,
+    num_block_cols: usize,
+    include_curvature: bool,
+    num_cols: usize,
+    col_ops: Vec<ColOp>,
+    num_plan: Vec<(usize, u8)>,
+    cat_plan: Vec<(usize, usize, usize)>,
+}
+
+impl PredictionRowEncoder {
+    /// Build a reusable row encoder from `(factors, terms, num_block_cols, include_curvature)`.
+    pub fn new(
+        factors: &[FactorDef],
+        terms: &[ModelTerm],
+        num_block_cols: usize,
+        include_curvature: bool,
+    ) -> DoeResult<Self> {
+        let mut meta = Vec::with_capacity(factors.len());
+        let mut cat_factors = Vec::new();
+        for (fi, f) in factors.iter().enumerate() {
+            match &f.kind {
+                FactorType::Numeric { low, high } => {
+                    let mid = 0.5 * (high + low);
+                    let half = 0.5 * (high - low);
+                    let inv_half_range = if half.abs() < 1e-15 { 0.0 } else { 1.0 / half };
+                    meta.push(FactorEncoderMeta::Numeric {
+                        name: f.name.clone(),
+                        mid,
+                        inv_half_range,
+                    });
+                }
+                FactorType::Categoric { levels } => {
+                    let k = levels.len();
+                    if k < 2 {
+                        return Err(DoeError::InvalidInput(format!(
+                            "Categoric factor '{}' must have at least 2 levels",
+                            f.name
+                        )));
+                    }
+                    cat_factors.push((fi, k));
+                    meta.push(FactorEncoderMeta::Categoric {
+                        name: f.name.clone(),
+                        levels: levels.clone(),
+                        num_contrasts: k - 1,
+                    });
+                }
+            }
+        }
+
+        for t in terms {
+            validate_term(factors, t)?;
+        }
+
+        let mut col_ops = Vec::with_capacity(terms.len());
+        let mut num_plan: Vec<(usize, u8)> = Vec::new();
+        let mut cat_plan: Vec<(usize, usize, usize)> = Vec::new();
+
+        for term in terms {
+            let mut term_nums: Vec<(usize, u8)> = Vec::new();
+            let mut term_cats: Vec<(usize, usize)> = Vec::new();
+            for &(fidx, exp) in &term.powers {
+                match &meta[fidx] {
+                    FactorEncoderMeta::Numeric { .. } => term_nums.push((fidx, exp)),
+                    FactorEncoderMeta::Categoric { num_contrasts, .. } => {
+                        term_cats.push((fidx, *num_contrasts));
+                    }
+                }
+            }
+
+            if term_cats.is_empty() {
+                match term_nums.as_slice() {
+                    &[(a, 1)] => col_ops.push(ColOp::Linear(a)),
+                    &[(a, 2)] => col_ops.push(ColOp::Quadratic(a)),
+                    &[(a, 1), (b, 1)] => col_ops.push(ColOp::Interaction2(a, b)),
+                    _ => {
+                        let num_start = num_plan.len() as u32;
+                        let num_len = term_nums.len() as u16;
+                        num_plan.extend_from_slice(&term_nums);
+                        col_ops.push(ColOp::General {
+                            num_start,
+                            num_len,
+                            cat_start: 0,
+                            cat_len: 0,
+                        });
+                    }
+                }
+            } else {
+                // Cartesian product over categoric contrast columns in exact expand_term_row order
+                let mut combos: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new()];
+                for &(fidx, n_contrasts) in &term_cats {
+                    let mut next = Vec::with_capacity(combos.len() * n_contrasts);
+                    for prev in &combos {
+                        for ci in 0..n_contrasts {
+                            let mut c = prev.clone();
+                            c.push((fidx, ci, n_contrasts));
+                            next.push(c);
+                        }
+                    }
+                    combos = next;
+                }
+                let num_start = num_plan.len() as u32;
+                let num_len = term_nums.len() as u16;
+                num_plan.extend_from_slice(&term_nums);
+                for combo in combos {
+                    let cat_start = cat_plan.len() as u32;
+                    let cat_len = combo.len() as u16;
+                    cat_plan.extend_from_slice(&combo);
+                    col_ops.push(ColOp::General {
+                        num_start,
+                        num_len,
+                        cat_start,
+                        cat_len,
+                    });
+                }
+            }
+        }
+
+        let num_cols = 1 + num_block_cols + col_ops.len() + usize::from(include_curvature);
+
+        Ok(Self {
+            factors: meta,
+            cat_factors,
+            num_block_cols,
+            include_curvature,
+            num_cols,
+            col_ops,
+            num_plan,
+            cat_plan,
+        })
+    }
+
+    /// Total number of columns produced in each encoded prediction row.
+    #[inline]
+    pub fn num_cols(&self) -> usize {
+        self.num_cols
+    }
+
+    /// Number of input factors expected by this encoder.
+    #[inline]
+    pub fn num_factors(&self) -> usize {
+        self.factors.len()
+    }
+
+    /// Encode a single numeric actual value into coded `[-1, +1]` units.
+    #[inline]
+    pub fn encode_numeric_value(&self, factor_idx: usize, actual: f64) -> f64 {
+        match &self.factors[factor_idx] {
+            FactorEncoderMeta::Numeric {
+                mid,
+                inv_half_range,
+                ..
+            } => {
+                if *inv_half_range == 0.0 {
+                    0.0
+                } else {
+                    (actual - *mid) * *inv_half_range
+                }
+            }
+            FactorEncoderMeta::Categoric { .. } => 0.0,
+        }
+    }
+
+    /// True if `factor_idx` is a degenerate numeric factor with zero half-range (`low == high`).
+    #[inline]
+    pub fn is_zero_range_numeric(&self, factor_idx: usize) -> bool {
+        matches!(
+            &self.factors[factor_idx],
+            FactorEncoderMeta::Numeric { inv_half_range, .. } if *inv_half_range == 0.0
+        )
+    }
+
+    fn fill_coded_and_cats(
+        &self,
+        factor_values: &[FactorValue],
+        coded_out: &mut [f64],
+        cats_out: &mut [usize],
+    ) -> DoeResult<()> {
+        for (i, (meta, fv)) in self.factors.iter().zip(factor_values.iter()).enumerate() {
+            match (meta, fv) {
+                (
+                    FactorEncoderMeta::Numeric {
+                        name,
+                        mid,
+                        inv_half_range,
+                    },
+                    FactorValue::Numeric(v),
+                ) => {
+                    if !v.is_finite() {
+                        return Err(DoeError::InvalidInput(format!(
+                            "Non-finite numeric value for factor '{}'",
+                            name
+                        )));
+                    }
+                    coded_out[i] = if *inv_half_range == 0.0 {
+                        0.0
+                    } else {
+                        (*v - *mid) * *inv_half_range
+                    };
+                    cats_out[i] = 0;
+                }
+                (
+                    FactorEncoderMeta::Categoric { name, levels, .. },
+                    FactorValue::Categoric(s),
+                ) => {
+                    let pos = levels.iter().position(|lv| lv == s).ok_or_else(|| {
+                        DoeError::InvalidInput(format!(
+                            "Unknown level '{}' for categoric factor '{}'",
+                            s, name
+                        ))
+                    })?;
+                    coded_out[i] = 0.0;
+                    cats_out[i] = pos;
+                }
+                (meta, _) => {
+                    let name = match meta {
+                        FactorEncoderMeta::Numeric { name, .. }
+                        | FactorEncoderMeta::Categoric { name, .. } => name,
+                    };
+                    return Err(DoeError::InvalidInput(format!(
+                        "Factor value type mismatch for factor '{}'",
+                        name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a slice of actual `FactorValue`s once into reusable `(coded_numeric, cat_levels)`
+    /// scratch buffers so grid/curve sweeps can mutate only the swept factor indices with zero
+    /// allocations and zero string lookups inside the loop.
+    pub fn prepare_factor_buffers(
+        &self,
+        factor_values: &[FactorValue],
+        coded_numeric: &mut Vec<f64>,
+        cat_levels: &mut Vec<usize>,
+    ) -> DoeResult<()> {
+        let k = self.factors.len();
+        if factor_values.len() != k {
+            return Err(DoeError::InvalidInput(format!(
+                "Expected {} factor values, got {}",
+                k,
+                factor_values.len()
+            )));
+        }
+        coded_numeric.resize(k, 0.0);
+        cat_levels.resize(k, 0);
+        self.fill_coded_and_cats(factor_values, coded_numeric, cat_levels)
+    }
+
+    /// Fill caller-owned `out` (`out.len() == self.num_cols()`) directly from already-coded
+    /// numeric values and categoric level indices with **zero heap allocations** and zero string ops.
+    pub fn encode_coded_into(
+        &self,
+        coded_numeric: &[f64],
+        cat_levels: &[usize],
+        out: &mut [f64],
+    ) -> DoeResult<()> {
+        let k = self.factors.len();
+        if coded_numeric.len() != k || cat_levels.len() != k {
+            return Err(DoeError::InvalidInput(format!(
+                "Expected {} factor entries, got numeric={} categoric={}",
+                k,
+                coded_numeric.len(),
+                cat_levels.len()
+            )));
+        }
+        if out.len() != self.num_cols {
+            return Err(DoeError::InvalidInput(format!(
+                "Expected output row buffer of length {}, got {}",
+                self.num_cols,
+                out.len()
+            )));
+        }
+        for &(fidx, num_levels) in &self.cat_factors {
+            if cat_levels[fidx] >= num_levels {
+                return Err(DoeError::InvalidInput(format!(
+                    "Categoric level index {} out of range ({} levels)",
+                    cat_levels[fidx], num_levels
+                )));
+            }
+        }
+
+        out[0] = 1.0;
+        let term_start = 1 + self.num_block_cols;
+        for v in &mut out[1..term_start] {
+            *v = 0.0;
+        }
+        let model_out = &mut out[term_start..term_start + self.col_ops.len()];
+        for (dst, &op) in model_out.iter_mut().zip(self.col_ops.iter()) {
+            *dst = match op {
+                ColOp::Linear(a) => coded_numeric[a],
+                ColOp::Quadratic(a) => {
+                    let x = coded_numeric[a];
+                    x * x
+                }
+                ColOp::Interaction2(a, b) => coded_numeric[a] * coded_numeric[b],
+                ColOp::General {
+                    num_start,
+                    num_len,
+                    cat_start,
+                    cat_len,
+                } => {
+                    let mut val = 1.0_f64;
+                    let c_start = cat_start as usize;
+                    let c_end = c_start + cat_len as usize;
+                    for &(fidx, ci, n_contrasts) in &self.cat_plan[c_start..c_end] {
+                        let pos = cat_levels[fidx];
+                        if pos == n_contrasts {
+                            val = -val;
+                        } else if pos != ci {
+                            val = 0.0;
+                            break;
+                        }
+                    }
+                    if val != 0.0 {
+                        let n_start = num_start as usize;
+                        let n_end = n_start + num_len as usize;
+                        for &(fidx, exp) in &self.num_plan[n_start..n_end] {
+                            let x = coded_numeric[fidx];
+                            val *= match exp {
+                                0 => 1.0,
+                                1 => x,
+                                2 => x * x,
+                                3 => x * x * x,
+                                _ => x.powi(exp as i32),
+                            };
+                        }
+                    }
+                    val
+                }
+            };
+        }
+        if self.include_curvature {
+            out[self.num_cols - 1] = 0.0;
+        }
+        Ok(())
+    }
+
+    /// Fill caller-owned `out` (`out.len() == self.num_cols()`) from actual `&[FactorValue]`
+    /// with zero heap allocations for designs up to 64 factors.
+    pub fn encode_into(&self, factor_values: &[FactorValue], out: &mut [f64]) -> DoeResult<()> {
+        let k = self.factors.len();
+        if factor_values.len() != k {
+            return Err(DoeError::InvalidInput(format!(
+                "Expected {} factor values, got {}",
+                k,
+                factor_values.len()
+            )));
+        }
+        if k <= 64 {
+            let mut coded = [0.0_f64; 64];
+            let mut cats = [0usize; 64];
+            self.fill_coded_and_cats(factor_values, &mut coded[..k], &mut cats[..k])?;
+            self.encode_coded_into(&coded[..k], &cats[..k], out)
+        } else {
+            let mut coded = vec![0.0_f64; k];
+            let mut cats = vec![0usize; k];
+            self.fill_coded_and_cats(factor_values, &mut coded, &mut cats)?;
+            self.encode_coded_into(&coded, &cats, out)
+        }
+    }
+}
+
 /// Build the full encoded design matrix `X` for the active rows of `table`.
 /// If `response_index` is `Some(r)`, rows with missing response `r` are excluded in addition to `ignored` rows.
 pub fn build_design_matrix(
@@ -621,3 +1021,184 @@ pub fn enforce_hierarchy(terms: &[ModelTerm]) -> Vec<ModelTerm> {
     });
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_row_close(got: &[f64], expected: &[f64], tol: f64, label: &str) {
+        assert_eq!(got.len(), expected.len(), "{}: row length mismatch", label);
+        for (j, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+            let err = (a - b).abs();
+            assert!(
+                err <= tol,
+                "{}: col {} mismatch: got={:.17e}, expected={:.17e}, diff={:.3e} > tol={:.3e}",
+                label,
+                j,
+                a,
+                b,
+                err,
+                tol
+            );
+        }
+    }
+
+    #[test]
+    fn test_prediction_row_encoder_matches_encode_prediction_row_mixed_blocks_curvature() {
+        let factors = vec![
+            FactorDef::numeric("A", "Temp", "C", 100.0, 200.0),
+            FactorDef::numeric("B", "Pressure", "bar", 1.5, 4.5),
+            FactorDef::categoric("C", "Catalyst", "", vec!["C1".into(), "C2".into()]),
+            FactorDef::categoric(
+                "D",
+                "Solvent",
+                "",
+                vec!["Water".into(), "Ethanol".into(), "Acetone".into()],
+            ),
+            FactorDef::categoric(
+                "E",
+                "Reactor",
+                "",
+                vec!["R1".into(), "R2".into(), "R3".into(), "R4".into()],
+            ),
+            // Degenerate zero-range numeric factor
+            FactorDef::numeric("F", "Fixed", "", 10.0, 10.0),
+        ];
+
+        let mut terms = generate_terms_for_order(&factors, ModelOrder::Quadratic);
+        // Add cubic numeric, num^2 * cat, and 3-way mixed num * cat * cat terms
+        terms.push(ModelTerm::new(vec![(0, 3)]));
+        terms.push(ModelTerm::new(vec![(0, 2), (1, 1)]));
+        terms.push(ModelTerm::new(vec![(0, 2), (3, 1)]));
+        terms.push(ModelTerm::new(vec![(1, 1), (2, 1), (3, 1)]));
+        terms.push(ModelTerm::new(vec![(0, 1), (3, 1), (4, 1)]));
+
+        for num_block_cols in [0usize, 1, 3] {
+            for include_curvature in [false, true] {
+                let enc =
+                    PredictionRowEncoder::new(&factors, &terms, num_block_cols, include_curvature)
+                        .expect("PredictionRowEncoder should build");
+                let mut out_direct = vec![0.0_f64; enc.num_cols()];
+                let mut out_coded = vec![0.0_f64; enc.num_cols()];
+                let mut coded_buf = Vec::new();
+                let mut cat_buf = Vec::new();
+
+                let c_levels = ["C1", "C2"];
+                let d_levels = ["Water", "Ethanol", "Acetone"];
+                let e_levels = ["R1", "R2", "R3", "R4"];
+                let numeric_pairs = [(100.0, 1.5), (137.25, 2.85), (150.0, 3.0), (212.5, 4.95)];
+
+                for &(a, b) in &numeric_pairs {
+                    for &c in &c_levels {
+                        for &d in &d_levels {
+                            for &e in &e_levels {
+                                let fv = vec![
+                                    FactorValue::Numeric(a),
+                                    FactorValue::Numeric(b),
+                                    FactorValue::Categoric(c.into()),
+                                    FactorValue::Categoric(d.into()),
+                                    FactorValue::Categoric(e.into()),
+                                    FactorValue::Numeric(10.0),
+                                ];
+                                let expected = encode_prediction_row(
+                                    &factors,
+                                    &terms,
+                                    &fv,
+                                    num_block_cols,
+                                    include_curvature,
+                                )
+                                .unwrap();
+                                assert_eq!(enc.num_cols(), expected.len());
+
+                                enc.encode_into(&fv, &mut out_direct).unwrap();
+                                assert_row_close(
+                                    &out_direct,
+                                    &expected,
+                                    1e-15,
+                                    "encode_into mixed",
+                                );
+
+                                enc.prepare_factor_buffers(&fv, &mut coded_buf, &mut cat_buf)
+                                    .unwrap();
+                                enc.encode_coded_into(&coded_buf, &cat_buf, &mut out_coded)
+                                    .unwrap();
+                                assert_eq!(
+                                    out_direct, out_coded,
+                                    "encode_into and encode_coded_into must be bit-identical"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_prediction_row_encoder_dyadic_bit_exact_and_validation() {
+        // Dyadic half-ranges (powers of 2) yield exact bit-for-bit equality with encode_prediction_row
+        let factors = vec![
+            FactorDef::numeric("A", "A", "", 0.0, 4.0),
+            FactorDef::numeric("B", "B", "", -2.0, 6.0),
+            FactorDef::categoric("C", "C", "", vec!["L1".into(), "L2".into(), "L3".into()]),
+        ];
+        let terms = generate_terms_for_order(&factors, ModelOrder::Quadratic);
+        let enc = PredictionRowEncoder::new(&factors, &terms, 2, true).unwrap();
+        let mut out = vec![0.0_f64; enc.num_cols()];
+
+        for &a in &[0.0, 1.5, 2.0, 4.0] {
+            for &b in &[-2.0, 0.5, 2.0, 6.0] {
+                for lvl in ["L1", "L2", "L3"] {
+                    let fv = vec![
+                        FactorValue::Numeric(a),
+                        FactorValue::Numeric(b),
+                        FactorValue::Categoric(lvl.into()),
+                    ];
+                    let expected = encode_prediction_row(&factors, &terms, &fv, 2, true).unwrap();
+                    enc.encode_into(&fv, &mut out).unwrap();
+                    assert_eq!(out, expected, "expected bit-exact parity on dyadic ranges");
+                }
+            }
+        }
+
+        // Validation error checks
+        assert!(enc.encode_into(&[], &mut out).is_err());
+        assert!(enc
+            .encode_into(
+                &[
+                    FactorValue::Numeric(f64::NAN),
+                    FactorValue::Numeric(0.0),
+                    FactorValue::Categoric("L1".into()),
+                ],
+                &mut out,
+            )
+            .is_err());
+        assert!(enc
+            .encode_into(
+                &[
+                    FactorValue::Numeric(1.0),
+                    FactorValue::Numeric(0.0),
+                    FactorValue::Categoric("UNKNOWN".into()),
+                ],
+                &mut out,
+            )
+            .is_err());
+        assert!(enc
+            .encode_into(
+                &[
+                    FactorValue::Categoric("L1".into()),
+                    FactorValue::Numeric(0.0),
+                    FactorValue::Categoric("L1".into()),
+                ],
+                &mut out,
+            )
+            .is_err());
+        assert!(enc.encode_coded_into(&[0.0, 0.0, 0.0], &[0, 0, 3], &mut out).is_err());
+        let mut short_buf = vec![0.0; enc.num_cols() - 1];
+        assert!(enc.encode_coded_into(&[0.0, 0.0, 0.0], &[0, 0, 0], &mut short_buf).is_err());
+
+        let bad_factors = vec![FactorDef::categoric("X", "X", "", vec!["OnlyOne".into()])];
+        assert!(PredictionRowEncoder::new(&bad_factors, &[], 0, false).is_err());
+    }
+}
+

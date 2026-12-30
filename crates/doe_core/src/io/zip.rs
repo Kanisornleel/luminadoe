@@ -569,7 +569,325 @@ pub fn inflate_raw(data: &[u8]) -> DoeResult<Vec<u8>> {
 }
 
 // ============================================================================
-// Pure-Rust PKZIP Writer (STORE Method 0)
+// Pure-Rust RFC-1951 Raw DEFLATE Compressor (LZ77 Hash-Chain + Fixed Huffman)
+// ============================================================================
+
+const DEFLATE_WINDOW_SIZE: usize = 32_768;
+const DEFLATE_WINDOW_MASK: usize = DEFLATE_WINDOW_SIZE - 1;
+const DEFLATE_HASH_BITS: u32 = 15;
+const DEFLATE_HASH_SIZE: usize = 1 << DEFLATE_HASH_BITS;
+const DEFLATE_MIN_MATCH: usize = 3;
+const DEFLATE_MAX_MATCH: usize = 258;
+const DEFLATE_MAX_CHAIN: usize = 48;
+const DEFLATE_NICE_MATCH: usize = 128;
+const DEFLATE_NIL: u32 = u32::MAX;
+const DEFLATE_MIN_COMPRESS_SIZE: usize = 64;
+
+const fn reverse_bits(mut code: u16, len: u8) -> u16 {
+    let mut rev = 0u16;
+    let mut i = 0u8;
+    while i < len {
+        rev = (rev << 1) | (code & 1);
+        code >>= 1;
+        i += 1;
+    }
+    rev
+}
+
+/// Precomputed bit-reversed RFC-1951 §3.2.6 fixed Huffman codes `(rev_code, bit_len)`
+/// for literal/length symbols `0..288`.
+const fn build_fixed_lit_codes() -> [(u16, u8); 288] {
+    let mut table = [(0u16, 0u8); 288];
+    let mut sym = 0usize;
+    while sym <= 143 {
+        table[sym] = (reverse_bits(48 + sym as u16, 8), 8);
+        sym += 1;
+    }
+    while sym <= 255 {
+        table[sym] = (reverse_bits(400 + (sym - 144) as u16, 9), 9);
+        sym += 1;
+    }
+    while sym <= 279 {
+        table[sym] = (reverse_bits((sym - 256) as u16, 7), 7);
+        sym += 1;
+    }
+    while sym <= 287 {
+        table[sym] = (reverse_bits(192 + (sym - 280) as u16, 8), 8);
+        sym += 1;
+    }
+    table
+}
+
+/// Precomputed bit-reversed 5-bit fixed Huffman codes for distance symbols `0..30`.
+const fn build_fixed_dist_codes() -> [u16; 30] {
+    let mut table = [0u16; 30];
+    let mut sym = 0usize;
+    while sym < 30 {
+        table[sym] = reverse_bits(sym as u16, 5);
+        sym += 1;
+    }
+    table
+}
+
+/// Precomputed `(len_symbol, extra_val, extra_bits)` indexed by match length `3..=258`.
+const fn build_len_encode_table() -> [(u16, u8, u8); 259] {
+    let mut table = [(0u16, 0u8, 0u8); 259];
+    let mut idx = 0usize;
+    while idx < 29 {
+        let base = LEN_BASE[idx] as usize;
+        let extra = LEN_EXTRA[idx];
+        let span = 1usize << extra;
+        let mut off = 0usize;
+        while off < span {
+            let length = base + off;
+            if length <= 258 {
+                table[length] = (257 + idx as u16, off as u8, extra);
+            }
+            off += 1;
+        }
+        idx += 1;
+    }
+    table
+}
+
+const FIXED_LIT_CODES: [(u16, u8); 288] = build_fixed_lit_codes();
+const FIXED_DIST_CODES: [u16; 30] = build_fixed_dist_codes();
+const LEN_ENCODE_TABLE: [(u16, u8, u8); 259] = build_len_encode_table();
+
+#[inline]
+fn encode_distance(dist: usize) -> (usize, u16, u8) {
+    debug_assert!((1..=DEFLATE_WINDOW_SIZE).contains(&dist));
+    let d = (dist - 1) as u32;
+    if d < 4 {
+        return (d as usize, 0, 0);
+    }
+    let msb = 31 - d.leading_zeros();
+    let extra_bits = (msb - 1) as u8;
+    let sym = (2 * msb + ((d >> (msb - 1)) & 1)) as usize;
+    let extra_val = (d & ((1u32 << extra_bits) - 1)) as u16;
+    (sym, extra_val, extra_bits)
+}
+
+struct DeflateBitWriter {
+    out: Vec<u8>,
+    bit_buf: u64,
+    bit_count: u32,
+}
+
+impl DeflateBitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits_lsb(&mut self, value: u32, nbits: u32) {
+        debug_assert!(nbits <= 32);
+        debug_assert!(nbits == 32 || value < (1u32 << nbits));
+        self.bit_buf |= (value as u64) << self.bit_count;
+        self.bit_count += nbits;
+        while self.bit_count >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    #[inline]
+    fn write_literal(&mut self, byte: u8) {
+        let (code, len) = FIXED_LIT_CODES[byte as usize];
+        self.write_bits_lsb(code as u32, len as u32);
+    }
+
+    #[inline]
+    fn write_match(&mut self, length: usize, distance: usize) {
+        let (len_sym, len_extra_val, len_extra_bits) = LEN_ENCODE_TABLE[length];
+        let (len_code, len_code_bits) = FIXED_LIT_CODES[len_sym as usize];
+        self.write_bits_lsb(len_code as u32, len_code_bits as u32);
+        if len_extra_bits > 0 {
+            self.write_bits_lsb(len_extra_val as u32, len_extra_bits as u32);
+        }
+
+        let (dist_sym, dist_extra_val, dist_extra_bits) = encode_distance(distance);
+        let dist_code = FIXED_DIST_CODES[dist_sym];
+        self.write_bits_lsb(dist_code as u32, 5);
+        if dist_extra_bits > 0 {
+            self.write_bits_lsb(dist_extra_val as u32, dist_extra_bits as u32);
+        }
+    }
+
+    #[inline]
+    fn write_eob(&mut self) {
+        let (code, len) = FIXED_LIT_CODES[256];
+        self.write_bits_lsb(code as u32, len as u32);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_count > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+        }
+        self.out
+    }
+}
+
+#[inline]
+fn deflate_hash3(b0: u8, b1: u8, b2: u8) -> usize {
+    let v = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+    (v.wrapping_mul(0x1E35_A7BD) >> (32 - DEFLATE_HASH_BITS)) as usize
+}
+
+#[inline]
+fn find_best_match(
+    input: &[u8],
+    pos: usize,
+    mut cand: u32,
+    prev: &[u32],
+    max_chain: usize,
+) -> (usize, usize) {
+    let n = input.len();
+    let max_len = (n - pos).min(DEFLATE_MAX_MATCH);
+    if max_len < DEFLATE_MIN_MATCH {
+        return (0, 0);
+    }
+    let min_pos = pos.saturating_sub(DEFLATE_WINDOW_SIZE);
+    let b0 = input[pos];
+    let b1 = input[pos + 1];
+    let b2 = input[pos + 2];
+
+    let mut best_len = DEFLATE_MIN_MATCH - 1;
+    let mut best_dist = 0usize;
+    let mut steps = 0usize;
+
+    while cand != DEFLATE_NIL && steps < max_chain {
+        let c = cand as usize;
+        if c < min_pos || c >= pos {
+            break;
+        }
+        if input[c + best_len] == input[pos + best_len]
+            && input[c] == b0
+            && input[c + 1] == b1
+            && input[c + 2] == b2
+        {
+            let mut len = 3usize;
+            while len < max_len && input[c + len] == input[pos + len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_dist = pos - c;
+                if best_len == max_len {
+                    break;
+                }
+            }
+        }
+
+        if pos - c == DEFLATE_WINDOW_SIZE {
+            // Slot `c & WINDOW_MASK` may already hold `pos`'s link; no older in-window candidate exists.
+            break;
+        }
+        let next = prev[c & DEFLATE_WINDOW_MASK];
+        if next >= cand {
+            break;
+        }
+        cand = next;
+        steps += 1;
+    }
+
+    if best_len >= DEFLATE_MIN_MATCH {
+        (best_len, best_dist)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Compress bytes into a raw RFC-1951 DEFLATE bit stream (as stored in PKZIP compression method 8).
+///
+/// Uses LZ77 hash-chain matching (3-byte hash, 32 KiB sliding window, max match 258, 1-step lazy
+/// matching) emitted as an RFC-1951 Fixed Huffman block (`BFINAL=1`, `BTYPE=01`).
+pub fn deflate_raw(input: &[u8]) -> Vec<u8> {
+    let mut bw = DeflateBitWriter::with_capacity((input.len() / 2).max(16));
+    // Block header: BFINAL=1 (1 bit LSB), BTYPE=01 (2 bits LSB -> Fixed Huffman)
+    bw.write_bits_lsb(1, 1);
+    bw.write_bits_lsb(1, 2);
+
+    let n = input.len();
+    if n < DEFLATE_MIN_MATCH {
+        for &b in input {
+            bw.write_literal(b);
+        }
+        bw.write_eob();
+        return bw.finish();
+    }
+
+    let mut head = vec![DEFLATE_NIL; DEFLATE_HASH_SIZE];
+    let mut prev = vec![DEFLATE_NIL; DEFLATE_WINDOW_SIZE];
+
+    let mut pos = 0usize;
+    while pos < n {
+        if pos + DEFLATE_MIN_MATCH <= n && pos < (DEFLATE_NIL as usize) {
+            let h = deflate_hash3(input[pos], input[pos + 1], input[pos + 2]);
+            let old_head = head[h];
+            prev[pos & DEFLATE_WINDOW_MASK] = old_head;
+            head[h] = pos as u32;
+
+            let (best_len, best_dist) =
+                find_best_match(input, pos, old_head, &prev, DEFLATE_MAX_CHAIN);
+
+            if best_len >= DEFLATE_MIN_MATCH {
+                // 1-step lazy match check: defer if `pos + 1` yields a strictly longer match.
+                let use_lazy = if best_len < DEFLATE_NICE_MATCH
+                    && pos + 1 + DEFLATE_MIN_MATCH <= n
+                    && pos + 1 < (DEFLATE_NIL as usize)
+                {
+                    let next_h = deflate_hash3(input[pos + 1], input[pos + 2], input[pos + 3]);
+                    let (next_len, _) = find_best_match(
+                        input,
+                        pos + 1,
+                        head[next_h],
+                        &prev,
+                        DEFLATE_MAX_CHAIN / 2,
+                    );
+                    next_len > best_len
+                } else {
+                    false
+                };
+
+                if use_lazy {
+                    bw.write_literal(input[pos]);
+                    pos += 1;
+                } else {
+                    bw.write_match(best_len, best_dist);
+                    let end = (pos + best_len).min(n.saturating_sub(DEFLATE_MIN_MATCH - 1));
+                    let mut p = pos + 1;
+                    while p < end && p < (DEFLATE_NIL as usize) {
+                        let mh = deflate_hash3(input[p], input[p + 1], input[p + 2]);
+                        prev[p & DEFLATE_WINDOW_MASK] = head[mh];
+                        head[mh] = p as u32;
+                        p += 1;
+                    }
+                    pos += best_len;
+                }
+            } else {
+                bw.write_literal(input[pos]);
+                pos += 1;
+            }
+        } else {
+            bw.write_literal(input[pos]);
+            pos += 1;
+        }
+    }
+
+    bw.write_eob();
+    bw.finish()
+}
+
+// ============================================================================
+// Pure-Rust PKZIP Writer (STORE Method 0 + DEFLATE Method 8)
 // ============================================================================
 
 struct ZipWriteEntry {
@@ -577,7 +895,8 @@ struct ZipWriteEntry {
     data: Vec<u8>,
 }
 
-/// Minimal PKZIP archive writer using STORE (compression method 0).
+/// Pure-Rust PKZIP 2.0 archive writer supporting adaptive RFC-1951 DEFLATE (method 8)
+/// with automatic STORE (method 0) fallback for tiny or incompressible entries.
 ///
 /// Produces standard PKZIP 2.0 archives compatible with Microsoft Excel, Microsoft Word,
 /// LibreOffice, macOS Archive Utility, and Python `zipfile`.
@@ -619,29 +938,48 @@ impl ZipWriter {
         for entry in &self.entries {
             let name_bytes = entry.name.as_bytes();
             let crc = crc32(&entry.data);
-            let size = entry.data.len() as u32;
+            let uncompressed_size = entry.data.len() as u32;
             let flags: u16 = if entry.name.is_ascii() { 0x0000 } else { 0x0800 };
             let local_offset = out.len() as u32;
+
+            let deflated_opt = if entry.data.len() >= DEFLATE_MIN_COMPRESS_SIZE {
+                let candidate = deflate_raw(&entry.data);
+                if candidate.len() < entry.data.len() {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let (method, payload): (u16, &[u8]) = match &deflated_opt {
+                Some(compressed) => (METHOD_DEFLATE, compressed.as_slice()),
+                None => (METHOD_STORE, entry.data.as_slice()),
+            };
+            let compressed_size = payload.len() as u32;
 
             // Local file header (30 bytes + filename + payload)
             push_u32_le(&mut out, LOCAL_FILE_HEADER_SIG);
             push_u16_le(&mut out, 20); // version needed to extract (2.0)
             push_u16_le(&mut out, flags);
-            push_u16_le(&mut out, METHOD_STORE);
+            push_u16_le(&mut out, method);
             push_u16_le(&mut out, DOS_TIME);
             push_u16_le(&mut out, DOS_DATE);
             push_u32_le(&mut out, crc);
-            push_u32_le(&mut out, size);
-            push_u32_le(&mut out, size);
+            push_u32_le(&mut out, compressed_size);
+            push_u32_le(&mut out, uncompressed_size);
             push_u16_le(&mut out, name_bytes.len() as u16);
             push_u16_le(&mut out, 0); // extra field length
             out.extend_from_slice(name_bytes);
-            out.extend_from_slice(&entry.data);
+            out.extend_from_slice(payload);
 
             central_records.push(CentralWriteRecord {
                 name_bytes,
+                method,
                 crc,
-                size,
+                compressed_size,
+                uncompressed_size,
                 flags,
                 local_offset,
             });
@@ -653,12 +991,12 @@ impl ZipWriter {
             push_u16_le(&mut out, 20); // version made by (2.0, MS-DOS)
             push_u16_le(&mut out, 20); // version needed to extract (2.0)
             push_u16_le(&mut out, rec.flags);
-            push_u16_le(&mut out, METHOD_STORE);
+            push_u16_le(&mut out, rec.method);
             push_u16_le(&mut out, DOS_TIME);
             push_u16_le(&mut out, DOS_DATE);
             push_u32_le(&mut out, rec.crc);
-            push_u32_le(&mut out, rec.size);
-            push_u32_le(&mut out, rec.size);
+            push_u32_le(&mut out, rec.compressed_size);
+            push_u32_le(&mut out, rec.uncompressed_size);
             push_u16_le(&mut out, rec.name_bytes.len() as u16);
             push_u16_le(&mut out, 0); // extra field length
             push_u16_le(&mut out, 0); // file comment length
@@ -687,8 +1025,10 @@ impl ZipWriter {
 
 struct CentralWriteRecord<'a> {
     name_bytes: &'a [u8],
+    method: u16,
     crc: u32,
-    size: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
     flags: u16,
     local_offset: u32,
 }
@@ -1339,5 +1679,195 @@ mod tests {
 
         let zr = ZipReader::from_bytes(&zip).unwrap();
         assert_eq!(zr.read_file("sheet1.xml").unwrap(), payload);
+    }
+
+    #[test]
+    fn deflate_length_and_distance_tables_are_exact() {
+        for len in 3usize..=258 {
+            let (sym, extra_val, extra_bits) = LEN_ENCODE_TABLE[len];
+            assert!((257..=285).contains(&sym), "bad len symbol for {len}");
+            let idx = (sym - 257) as usize;
+            assert_eq!(LEN_EXTRA[idx], extra_bits, "extra_bits mismatch for {len}");
+            assert!(
+                (extra_val as u32) < (1u32 << extra_bits),
+                "extra_val out of range for {len}"
+            );
+            assert_eq!(LEN_BASE[idx] as usize + extra_val as usize, len);
+        }
+        // RFC-1951 canonical check: length 258 must use symbol 285 with 0 extra bits.
+        assert_eq!(LEN_ENCODE_TABLE[258], (285, 0, 0));
+
+        for dist in 1usize..=DEFLATE_WINDOW_SIZE {
+            let (sym, extra_val, extra_bits) = encode_distance(dist);
+            assert!(sym < 30, "bad dist symbol for {dist}");
+            assert_eq!(DIST_EXTRA[sym], extra_bits, "extra_bits mismatch for {dist}");
+            assert!(
+                (extra_val as u32) < (1u32 << extra_bits),
+                "extra_val out of range for {dist}"
+            );
+            assert_eq!(DIST_BASE[sym] as usize + extra_val as usize, dist);
+        }
+    }
+
+    #[test]
+    fn deflate_roundtrip_empty_tiny_and_all_bytes() {
+        // Canonical RFC-1951 empty Fixed-Huffman stream: BFINAL=1, BTYPE=01, EOB=0000000 -> [0x03, 0x00]
+        let empty = deflate_raw(b"");
+        assert_eq!(empty, &[0x03, 0x00]);
+        assert_eq!(inflate_raw(&empty).unwrap(), b"");
+
+        for sample in [
+            b"a".as_slice(),
+            b"ab".as_slice(),
+            b"abc".as_slice(),
+            b"aaaa".as_slice(),
+            b"Hello, LuminaDOE!".as_slice(),
+            b"\x00\x7F\x80\x8F\x90\xFE\xFF".as_slice(),
+        ] {
+            let comp = deflate_raw(sample);
+            assert_eq!(inflate_raw(&comp).unwrap(), sample);
+        }
+
+        // All 256 byte values (exercises 8-bit 0..=143 and 9-bit 144..=255 fixed literals)
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let comp_all = deflate_raw(&all_bytes);
+        assert_eq!(inflate_raw(&comp_all).unwrap(), all_bytes);
+
+        // Repeated all_bytes compresses cleanly
+        let mut all_x4 = Vec::with_capacity(1024);
+        for _ in 0..4 {
+            all_x4.extend_from_slice(&all_bytes);
+        }
+        let comp_x4 = deflate_raw(&all_x4);
+        assert!(comp_x4.len() < all_x4.len() / 2);
+        assert_eq!(inflate_raw(&comp_x4).unwrap(), all_x4);
+    }
+
+    #[test]
+    fn deflate_roundtrip_boundary_lengths_and_distances() {
+        // Boundary match lengths (3, 10, 11, 258, >258) at distances 1 and 2 (overlapping RLE)
+        for &m_len in &[3usize, 4, 10, 11, 12, 18, 19, 34, 35, 66, 67, 130, 131, 257, 258, 259, 600] {
+            // Distance 1: 1 seed byte + m_len repeated bytes
+            let d1 = vec![b'Z'; m_len + 1];
+            let c1 = deflate_raw(&d1);
+            assert_eq!(inflate_raw(&c1).unwrap(), d1, "failed dist=1 len={m_len}");
+
+            // Distance 2: alternating pair
+            let mut d2 = Vec::with_capacity(m_len + 2);
+            for i in 0..(m_len + 2) {
+                d2.push(if i % 2 == 0 { b'A' } else { b'B' });
+            }
+            let c2 = deflate_raw(&d2);
+            assert_eq!(inflate_raw(&c2).unwrap(), d2, "failed dist=2 len={m_len}");
+        }
+
+        // Exact window boundary distances including dist = 32767, 32768, and 32769 (outside window)
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_byte = || -> u8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng & 0xFF) as u8
+        };
+
+        for &dist in &[1usize, 2, 4, 5, 256, 257, 16_384, 16_385, 32_767, 32_768, 32_769] {
+            for &pat_len in &[3usize, 10, 11, 258] {
+                let mut buf = Vec::with_capacity(dist + pat_len + 16);
+                let mut pat = Vec::with_capacity(pat_len);
+                for _ in 0..pat_len {
+                    pat.push(next_byte());
+                }
+                buf.extend_from_slice(&pat);
+                if dist > pat_len {
+                    for _ in 0..(dist - pat_len) {
+                        buf.push(next_byte());
+                    }
+                } else {
+                    buf.truncate(dist);
+                }
+                // Place copy starting at exact offset `dist` from index 0
+                let copy_from_0: Vec<u8> = (0..pat_len).map(|i| buf[i % buf.len()]).collect();
+                buf.extend_from_slice(&copy_from_0);
+
+                let comp = deflate_raw(&buf);
+                let dec = inflate_raw(&comp).unwrap();
+                assert_eq!(dec, buf, "roundtrip failed for dist={dist}, pat_len={pat_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn deflate_roundtrip_random_and_large_ooxml_payload() {
+        // Pseudo-random incompressible bytes (xorshift64)
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut random_bytes = Vec::with_capacity(8192);
+        for _ in 0..8192 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            random_bytes.push((rng >> 24) as u8);
+        }
+        let comp_rand = deflate_raw(&random_bytes);
+        assert_eq!(inflate_raw(&comp_rand).unwrap(), random_bytes);
+
+        // >64 KiB repetitive OOXML-like XML payload (spanning multiple 32 KiB sliding windows)
+        let mut xml = String::with_capacity(96 * 1024);
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document><w:body>");
+        for i in 0..900 {
+            xml.push_str(&format!(
+                "<w:tr><w:tc><w:p><w:r><w:t>Run {i}: ANOVA F-value = {:.4}, p = 0.0001 (วิเคราะห์ผลลัพธ์)</w:t></w:r></w:p></w:tc></w:tr>",
+                12.3456 + (i as f64) * 0.01
+            ));
+        }
+        xml.push_str("</w:body></w:document>");
+        assert!(xml.len() > 64 * 1024);
+
+        let comp_xml = deflate_raw(xml.as_bytes());
+        assert!(
+            comp_xml.len() * 6 < xml.len(),
+            "Expected >6x compression on repetitive XML, got {} -> {} bytes",
+            xml.len(),
+            comp_xml.len()
+        );
+        assert_eq!(inflate_raw(&comp_xml).unwrap(), xml.as_bytes());
+    }
+
+    #[test]
+    fn zip_writer_uses_deflate_and_falls_back_to_store() {
+        let xml_body = "<w:p><w:r><w:t>LuminaDOE ANOVA &amp; RSM Report</w:t></w:r></w:p>".repeat(80);
+        let tiny = b"small entry (<64B)";
+
+        // Incompressible random data (>= 64 bytes) should fall back to METHOD_STORE
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut incompressible = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            incompressible.push((rng & 0xFF) as u8);
+        }
+
+        let mut zw = ZipWriter::new();
+        zw.add_text_file("word/document.xml", &xml_body);
+        zw.add_file("tiny.txt", tiny);
+        zw.add_file("random.bin", &incompressible);
+        let archive = zw.finish();
+
+        let zr = ZipReader::from_bytes(&archive).unwrap();
+
+        let xml_entry = zr.find_entry("word/document.xml").unwrap();
+        assert_eq!(xml_entry.method, METHOD_DEFLATE);
+        assert!(xml_entry.compressed_size < xml_entry.uncompressed_size / 5);
+        assert_eq!(xml_entry.crc32, crc32(xml_body.as_bytes()));
+        assert_eq!(zr.read_file_string("word/document.xml").unwrap(), xml_body);
+
+        let tiny_entry = zr.find_entry("tiny.txt").unwrap();
+        assert_eq!(tiny_entry.method, METHOD_STORE);
+        assert_eq!(zr.read_file("tiny.txt").unwrap(), tiny);
+
+        let rand_entry = zr.find_entry("random.bin").unwrap();
+        assert_eq!(rand_entry.method, METHOD_STORE);
+        assert_eq!(rand_entry.compressed_size, incompressible.len() as u32);
+        assert_eq!(zr.read_file("random.bin").unwrap(), incompressible);
     }
 }

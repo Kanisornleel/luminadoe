@@ -328,6 +328,15 @@ impl FittedResponseModel {
         }
     }
 
+    fn build_row_encoder(&self) -> DoeResult<coding::PredictionRowEncoder> {
+        coding::PredictionRowEncoder::new(
+            &self.factors,
+            &self.config.terms,
+            self.num_block_cols,
+            self.has_curvature,
+        )
+    }
+
     /// Predict in transformed response space, returning `(y_hat_trans, x0^T (X^T X)^+ x0)`.
     pub fn predict_transformed(&self, factor_values: &[FactorValue]) -> DoeResult<(f64, f64)> {
         let x0 = coding::encode_prediction_row(
@@ -338,13 +347,20 @@ impl FittedResponseModel {
             self.has_curvature,
         )?;
         let y_hat = linalg::dot(&x0, &self.ols.beta);
-        let quad = self.ols.xtx_pinv.quad_form(&x0)?.max(0.0);
+        let quad = self.ols.xtx_pinv.quad_form_sym(&x0)?.max(0.0);
         Ok((y_hat, quad))
     }
 
     /// Predict back-transformed median response on the original scale.
     pub fn predict_raw(&self, factor_values: &[FactorValue]) -> DoeResult<f64> {
-        let (y_hat, _) = self.predict_transformed(factor_values)?;
+        let x0 = coding::encode_prediction_row(
+            &self.factors,
+            &self.config.terms,
+            factor_values,
+            self.num_block_cols,
+            self.has_curvature,
+        )?;
+        let y_hat = linalg::dot(&x0, &self.ols.beta);
         safe_invert_transform(y_hat, self.config.transform)
     }
 
@@ -556,6 +572,12 @@ impl FittedResponseModel {
         };
         let spec = self.config.transform;
 
+        let encoder = self.build_row_encoder()?;
+        let mut coded = Vec::new();
+        let mut cats = Vec::new();
+        encoder.prepare_factor_buffers(held_values, &mut coded, &mut cats)?;
+        let mut row_buf = vec![0.0_f64; encoder.num_cols()];
+
         let mut numeric_points = Vec::new();
         let mut categoric_points = Vec::new();
         let mut lsd_half_width = None;
@@ -563,15 +585,17 @@ impl FittedResponseModel {
         match &factor.kind {
             FactorType::Numeric { low, high } => {
                 let n = n_points.max(2);
-                let mut pt = held_values.to_vec();
+                numeric_points.reserve(n);
                 for i in 0..n {
                     let frac = (i as f64) / ((n - 1) as f64);
                     let x_actual = low + (high - low) * frac;
-                    let x_coded = factor.encode_numeric(x_actual).unwrap_or(0.0);
-                    pt[factor_idx] = FactorValue::Numeric(x_actual);
-                    let (y_hat, v) = self.predict_transformed(&pt)?;
+                    let x_coded = encoder.encode_numeric_value(factor_idx, x_actual);
+                    coded[factor_idx] = x_coded;
+                    encoder.encode_coded_into(&coded, &cats, &mut row_buf)?;
+                    let y_hat = linalg::dot(&row_buf, &self.ols.beta);
                     let predicted = safe_invert_transform(y_hat, spec)?;
                     let (ci_low, ci_high) = if has_err {
+                        let v = self.ols.xtx_pinv.quad_form_sym(&row_buf)?.max(0.0);
                         let half = t_crit * std_dev * v.sqrt();
                         invert_interval(y_hat - half, y_hat + half, spec)?
                     } else {
@@ -606,12 +630,14 @@ impl FittedResponseModel {
                 };
                 lsd_half_width = lsd_half_trans;
 
-                let mut pt = held_values.to_vec();
+                categoric_points.reserve(levels.len());
                 for (li, lvl) in levels.iter().enumerate() {
-                    pt[factor_idx] = FactorValue::Categoric(lvl.clone());
-                    let (y_hat, v) = self.predict_transformed(&pt)?;
+                    cats[factor_idx] = li;
+                    encoder.encode_coded_into(&coded, &cats, &mut row_buf)?;
+                    let y_hat = linalg::dot(&row_buf, &self.ols.beta);
                     let predicted = safe_invert_transform(y_hat, spec)?;
                     let (ci_low, ci_high) = if has_err {
+                        let v = self.ols.xtx_pinv.quad_form_sym(&row_buf)?.max(0.0);
                         let half = t_crit * std_dev * v.sqrt();
                         invert_interval(y_hat - half, y_hat + half, spec)?
                     } else {
@@ -702,34 +728,39 @@ impl FittedResponseModel {
         };
         let spec = self.config.transform;
 
+        let encoder = self.build_row_encoder()?;
+        let mut coded = Vec::new();
+        let mut cats = Vec::new();
+        encoder.prepare_factor_buffers(held_values, &mut coded, &mut cats)?;
+        let mut row_buf = vec![0.0_f64; encoder.num_cols()];
+
         // Build X-axis sweep values
-        let (x_is_categoric, x_numeric, x_labels, x_vals): (
+        let (x_is_categoric, x_numeric, x_labels, x_coded): (
             bool,
             Vec<f64>,
             Vec<String>,
-            Vec<FactorValue>,
+            Vec<f64>,
         ) = match &fx.kind {
             FactorType::Numeric { low, high } => {
                 let n = n_points.max(2);
                 let mut nums = Vec::with_capacity(n);
                 let mut lbls = Vec::with_capacity(n);
-                let mut fvs = Vec::with_capacity(n);
+                let mut x_c = Vec::with_capacity(n);
                 for i in 0..n {
                     let frac = (i as f64) / ((n - 1) as f64);
                     let x = low + (high - low) * frac;
                     nums.push(x);
                     lbls.push(format_compact(x));
-                    fvs.push(FactorValue::Numeric(x));
+                    x_c.push(encoder.encode_numeric_value(factor_x, x));
                 }
-                (false, nums, lbls, fvs)
+                (false, nums, lbls, x_c)
             }
-            FactorType::Categoric { levels } => {
-                let fvs = levels
-                    .iter()
-                    .map(|l| FactorValue::Categoric(l.clone()))
-                    .collect();
-                (true, Vec::new(), levels.clone(), fvs)
-            }
+            FactorType::Categoric { levels } => (true, Vec::new(), levels.clone(), Vec::new()),
+        };
+        let x_len = if x_is_categoric {
+            x_labels.len()
+        } else {
+            x_coded.len()
         };
 
         // Build trace levels
@@ -751,17 +782,29 @@ impl FittedResponseModel {
         };
 
         let mut series = Vec::with_capacity(trace_levels.len());
-        let mut pt = held_values.to_vec();
-        for (trace_label, trace_value) in trace_levels {
-            pt[factor_trace] = trace_value.clone();
-            let mut predicted = Vec::with_capacity(x_vals.len());
-            let mut ci_low = Vec::with_capacity(x_vals.len());
-            let mut ci_high = Vec::with_capacity(x_vals.len());
-            for xv in &x_vals {
-                pt[factor_x] = xv.clone();
-                let (y_hat, v) = self.predict_transformed(&pt)?;
+        for (trace_idx, (trace_label, trace_value)) in trace_levels.into_iter().enumerate() {
+            match &trace_value {
+                FactorValue::Numeric(v) => {
+                    coded[factor_trace] = encoder.encode_numeric_value(factor_trace, *v);
+                }
+                FactorValue::Categoric(_) => {
+                    cats[factor_trace] = trace_idx;
+                }
+            }
+            let mut predicted = Vec::with_capacity(x_len);
+            let mut ci_low = Vec::with_capacity(x_len);
+            let mut ci_high = Vec::with_capacity(x_len);
+            for xi in 0..x_len {
+                if x_is_categoric {
+                    cats[factor_x] = xi;
+                } else {
+                    coded[factor_x] = x_coded[xi];
+                }
+                encoder.encode_coded_into(&coded, &cats, &mut row_buf)?;
+                let y_hat = linalg::dot(&row_buf, &self.ols.beta);
                 let pred = safe_invert_transform(y_hat, spec)?;
                 let (lo, hi) = if has_err {
+                    let v = self.ols.xtx_pinv.quad_form_sym(&row_buf)?.max(0.0);
                     let half = t_crit * std_dev * v.sqrt();
                     invert_interval(y_hat - half, y_hat + half, spec)?
                 } else {
@@ -841,7 +884,16 @@ impl FittedResponseModel {
         n_points: usize,
     ) -> DoeResult<PerturbationGraph> {
         self.validate_held_values(ref_point)?;
-        let ref_predicted = self.predict_raw(ref_point)?;
+        let encoder = self.build_row_encoder()?;
+        let mut coded = Vec::new();
+        let mut cats = Vec::new();
+        encoder.prepare_factor_buffers(ref_point, &mut coded, &mut cats)?;
+        let mut row_buf = vec![0.0_f64; encoder.num_cols()];
+        let spec = self.config.transform;
+
+        encoder.encode_coded_into(&coded, &cats, &mut row_buf)?;
+        let ref_predicted = safe_invert_transform(linalg::dot(&row_buf, &self.ols.beta), spec)?;
+
         let n = n_points.max(2);
         let mut curves = Vec::new();
 
@@ -856,23 +908,26 @@ impl FittedResponseModel {
                 ))
             })?;
             let ref_coded = factor.encode_numeric(ref_actual).unwrap_or(0.0);
+            let orig_coded = coded[fi];
+            let zero_range = encoder.is_zero_range_numeric(fi);
 
             let mut coded_values = Vec::with_capacity(n);
             let mut deviations = Vec::with_capacity(n);
             let mut actual_values = Vec::with_capacity(n);
             let mut predicted = Vec::with_capacity(n);
 
-            let mut pt = ref_point.to_vec();
             for i in 0..n {
-                let coded = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
-                let actual = factor.decode_numeric(coded).unwrap_or(ref_actual);
-                pt[fi] = FactorValue::Numeric(actual);
-                let pred = self.predict_raw(&pt)?;
-                coded_values.push(coded);
-                deviations.push(coded - ref_coded);
+                let c = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
+                let actual = factor.decode_numeric(c).unwrap_or(ref_actual);
+                coded[fi] = if zero_range { 0.0 } else { c };
+                encoder.encode_coded_into(&coded, &cats, &mut row_buf)?;
+                let pred = safe_invert_transform(linalg::dot(&row_buf, &self.ols.beta), spec)?;
+                coded_values.push(c);
+                deviations.push(c - ref_coded);
                 actual_values.push(actual);
                 predicted.push(pred);
             }
+            coded[fi] = orig_coded;
 
             curves.push(PerturbationCurve {
                 factor_index: fi,
@@ -1020,17 +1075,34 @@ impl FittedResponseModel {
             .map(|iy| low_y + (high_y - low_y) * (iy as f64) / ((ny - 1) as f64))
             .collect();
 
+        let encoder = self.build_row_encoder()?;
+        let mut coded = Vec::new();
+        let mut cats = Vec::new();
+        encoder.prepare_factor_buffers(held_values, &mut coded, &mut cats)?;
+        let mut row_buf = vec![0.0_f64; encoder.num_cols()];
+        let spec = self.config.transform;
+
+        let x_coded: Vec<f64> = x_values
+            .iter()
+            .map(|&xv| encoder.encode_numeric_value(factor_x, xv))
+            .collect();
+        let y_coded: Vec<f64> = y_values
+            .iter()
+            .map(|&yv| encoder.encode_numeric_value(factor_y, yv))
+            .collect();
+
         let mut z_grid = Vec::with_capacity(ny);
         let mut z_min = f64::INFINITY;
         let mut z_max = f64::NEG_INFINITY;
-        let mut pt = held_values.to_vec();
 
-        for &yv in &y_values {
-            pt[factor_y] = FactorValue::Numeric(yv);
+        for &yc in &y_coded {
+            coded[factor_y] = yc;
             let mut row = Vec::with_capacity(nx);
-            for &xv in &x_values {
-                pt[factor_x] = FactorValue::Numeric(xv);
-                let z = self.predict_raw(&pt)?;
+            for &xc in &x_coded {
+                coded[factor_x] = xc;
+                encoder.encode_coded_into(&coded, &cats, &mut row_buf)?;
+                let y_hat = linalg::dot(&row_buf, &self.ols.beta);
+                let z = safe_invert_transform(y_hat, spec)?;
                 if z.is_finite() {
                     if z < z_min {
                         z_min = z;
@@ -1059,11 +1131,14 @@ impl FittedResponseModel {
                     row.factors[factor_x].as_f64(),
                     row.factors[factor_y].as_f64(),
                 ) {
-                    let mut slice_pt = held_values.to_vec();
-                    slice_pt[factor_x] = FactorValue::Numeric(x);
-                    slice_pt[factor_y] = FactorValue::Numeric(y);
-                    let z_predicted = self
-                        .predict_raw(&slice_pt)
+                    coded[factor_x] = encoder.encode_numeric_value(factor_x, x);
+                    coded[factor_y] = encoder.encode_numeric_value(factor_y, y);
+                    let z_predicted = encoder
+                        .encode_coded_into(&coded, &cats, &mut row_buf)
+                        .and_then(|()| {
+                            let y_hat = linalg::dot(&row_buf, &self.ols.beta);
+                            safe_invert_transform(y_hat, spec)
+                        })
                         .unwrap_or(row.predicted_raw);
                     design_points.push(ProjectedDesignPoint {
                         x,
@@ -1731,4 +1806,148 @@ mod tests {
         assert!(model.cube_plot([0, 1, 1], &held).is_err());
         assert!(model.surface_grid(0, 0, &held, 10, 10).is_err());
     }
+
+    #[test]
+    fn test_zero_alloc_graphs_match_pointwise_predictions() {
+        // Mixed numeric + 3-level categoric design with NaturalLog transform & blocks
+        let factors = vec![
+            FactorDef::numeric("A", "Temp", "C", 100.0, 200.0),
+            FactorDef::numeric("B", "Pressure", "bar", 1.0, 5.0),
+            FactorDef::categoric("C", "Catalyst", "", vec!["C1".into(), "C2".into(), "C3".into()]),
+        ];
+        let mut rows = Vec::new();
+        let mut ord = 1usize;
+        for (ci, cat) in ["C1", "C2", "C3"].iter().enumerate() {
+            for &a in &[100.0, 150.0, 200.0] {
+                for &b in &[1.0, 3.0, 5.0] {
+                    let ca = (a - 150.0) / 50.0;
+                    let cb = (b - 3.0) / 2.0;
+                    let blk = if ord % 2 == 0 { 1 } else { 2 };
+                    let cat_eff = match ci {
+                        0 => 0.15,
+                        1 => -0.10,
+                        _ => -0.05,
+                    };
+                    let log_y = 3.5 + 0.25 * ca - 0.18 * cb + 0.09 * ca * cb - 0.07 * ca * ca
+                        + cat_eff
+                        + 0.04 * ca * cat_eff
+                        + if blk == 1 { 0.03 } else { -0.03 }
+                        + 0.01 * ((ord as f64) * 1.37).sin();
+                    rows.push(RunRow {
+                        std_order: ord,
+                        run_order: ord,
+                        block: blk,
+                        point_type: if ca == 0.0 && cb == 0.0 {
+                            PointType::Center
+                        } else {
+                            PointType::Factorial
+                        },
+                        factors: vec![
+                            FactorValue::Numeric(a),
+                            FactorValue::Numeric(b),
+                            FactorValue::Categoric((*cat).into()),
+                        ],
+                        responses: vec![Some(log_y.exp())],
+                        ignored: false,
+                        note: String::new(),
+                    });
+                    ord += 1;
+                }
+            }
+        }
+        let table = DesignTable {
+            name: "MixedLogBlocked".into(),
+            kind: DesignKind::GeneralFactorial,
+            factors,
+            responses: vec![ResponseDef::new("R1", "Rate", "1/s")],
+            rows,
+            notes: String::new(),
+        };
+        let mut cfg = AnalysisConfig::new(
+            0,
+            generate_terms_for_order(&table.factors, ModelOrder::Quadratic),
+        );
+        cfg.transform = TransformSpec::NaturalLog { k: 0.0 };
+        cfg.include_blocks = true;
+        let model = FittedResponseModel::fit(&table, &cfg).unwrap();
+        let held = vec![
+            FactorValue::Numeric(165.0),
+            FactorValue::Numeric(2.4),
+            FactorValue::Categoric("C2".into()),
+        ];
+
+        // 1. Surface Grid parity vs pointwise predict_raw
+        let sg = model.surface_grid(0, 1, &held, 9, 7).unwrap();
+        for (iy, &y) in sg.y_values.iter().enumerate() {
+            for (ix, &x) in sg.x_values.iter().enumerate() {
+                let pt = vec![
+                    FactorValue::Numeric(x),
+                    FactorValue::Numeric(y),
+                    held[2].clone(),
+                ];
+                let expected = model.predict_raw(&pt).unwrap();
+                assert!(
+                    (sg.z_grid[iy][ix] - expected).abs() < 1e-12,
+                    "surface_grid mismatch at ({}, {})",
+                    ix,
+                    iy
+                );
+            }
+        }
+
+        // 2. One-Factor numeric & categoric parity vs point_prediction
+        let g1_num = model.one_factor_curve(0, &held, 11, 0.05).unwrap();
+        for pt_out in &g1_num.numeric_points {
+            let pt = vec![
+                FactorValue::Numeric(pt_out.x_actual),
+                held[1].clone(),
+                held[2].clone(),
+            ];
+            let pp = model.point_prediction(&pt, 1, 0.05, 0.99).unwrap();
+            assert!((pt_out.predicted - pp.predicted_median).abs() < 1e-12);
+            assert!((pt_out.ci_low - pp.ci_low).abs() < 1e-12);
+            assert!((pt_out.ci_high - pp.ci_high).abs() < 1e-12);
+        }
+        let g1_cat = model.one_factor_curve(2, &held, 11, 0.05).unwrap();
+        for pt_out in &g1_cat.categoric_points {
+            let pt = vec![
+                held[0].clone(),
+                held[1].clone(),
+                FactorValue::Categoric(pt_out.level.clone()),
+            ];
+            let pp = model.point_prediction(&pt, 1, 0.05, 0.99).unwrap();
+            assert!((pt_out.predicted - pp.predicted_median).abs() < 1e-12);
+            assert!((pt_out.ci_low - pp.ci_low).abs() < 1e-12);
+            assert!((pt_out.ci_high - pp.ci_high).abs() < 1e-12);
+        }
+
+        // 3. Interaction graph (numeric x categoric) parity vs point_prediction
+        let ig = model.interaction_graph(0, 2, &held, 7, 0.05).unwrap();
+        for ser in &ig.series {
+            for (xi, &x) in ig.x_numeric.iter().enumerate() {
+                let pt = vec![
+                    FactorValue::Numeric(x),
+                    held[1].clone(),
+                    ser.trace_value.clone(),
+                ];
+                let pp = model.point_prediction(&pt, 1, 0.05, 0.99).unwrap();
+                assert!((ser.predicted[xi] - pp.predicted_median).abs() < 1e-12);
+                assert!((ser.ci_low[xi] - pp.ci_low).abs() < 1e-12);
+                assert!((ser.ci_high[xi] - pp.ci_high).abs() < 1e-12);
+            }
+        }
+
+        // 4. Perturbation graph parity vs predict_raw
+        let pg = model.perturbation_graph(&held, 9).unwrap();
+        assert!((pg.ref_predicted - model.predict_raw(&held).unwrap()).abs() < 1e-12);
+        for curve in &pg.curves {
+            for (i, &actual) in curve.actual_values.iter().enumerate() {
+                let mut pt = held.clone();
+                pt[curve.factor_index] = FactorValue::Numeric(actual);
+                let expected = model.predict_raw(&pt).unwrap();
+                assert!((curve.predicted[i] - expected).abs() < 1e-12);
+            }
+        }
+    }
 }
+

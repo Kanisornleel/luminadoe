@@ -20,7 +20,7 @@
  * Every JSON field name verified directly against `crates/doe_bridge/src/serialize.rs`.
  */
 
-import { api, copyText, copyTableHtml } from '../api.js';
+import { api, copyText, copyTableHtml, createLatestRunner, isAbortError } from '../api.js';
 import { t, getLang, formatNum, formatP, formatPct } from '../i18n.js';
 import {
   renderBoxCoxPlot,
@@ -558,6 +558,18 @@ export function renderAnalysis(container, ctx) {
   let surface3dPairKey = null;
   let heldDebounceTimer = null;
   let lastGraphData = null;
+  let activeGraphRunner = null;
+  let liveModelGraphRefresh = null;
+
+  function cancelModelGraphRunner() {
+    if (heldDebounceTimer) {
+      clearTimeout(heldDebounceTimer);
+      heldDebounceTimer = null;
+    }
+    if (activeGraphRunner) {
+      activeGraphRunner.cancel();
+    }
+  }
 
   function destroySurface3d() {
     if (surface3d) {
@@ -710,6 +722,9 @@ export function renderAnalysis(container, ctx) {
 
   function renderActiveTab() {
     if (destroyed) return;
+    cancelModelGraphRunner();
+    activeGraphRunner = null;
+    liveModelGraphRefresh = null;
     destroySurface3d();
     tabReqSeq += 1;
     tabBody.innerHTML = '';
@@ -3888,79 +3903,11 @@ export function renderAnalysis(container, ctx) {
       }
     }
 
-    async function fetchAndRenderGraph(inPlaceUpdate = false) {
-      if (destroyed) return;
+    const graphRunner = createLatestRunner(async (inPlaceUpdate, signal) => {
+      if (destroyed || signal?.aborted || activeTab !== 'model_graphs') return;
       const sub = ui.graphSubTab;
-      const numIdx = getNumericFactorIndices(design);
-      const factors = design.factors || [];
-
-      if (sub === 'one_factor') {
-        ctx?.setAxisRoles?.({ x: ui.graphOneFactorIdx });
-      } else if (sub === 'interaction' && factors.length >= 2) {
-        ctx?.setAxisRoles?.({ x: ui.graphInterX, y: ui.graphInterTrace });
-      } else if (sub === 'cube' && factors.length >= 3) {
-        ctx?.setAxisRoles?.({ x: ui.graphCubeX, y: ui.graphCubeY, z: ui.graphCubeZ });
-      } else if ((sub === 'contour' || sub === 'surface3d') && numIdx.length >= 2) {
-        ctx?.setAxisRoles?.({ x: ui.graphFactorX, y: ui.graphFactorY });
-      } else {
-        ctx?.setAxisRoles?.({});
-      }
-
-      // Client-side feasibility checks for clean UX messaging
-      if ((sub === 'contour' || sub === 'surface3d') && numIdx.length < 2) {
-        destroySurface3d();
-        frameActionsEl.innerHTML = '';
-        graphCanvasHostEl.className = 'chart-svg-host';
-        graphCanvasHostEl.style.height = '';
-        graphCanvasHostEl.innerHTML = `
-          <div class="empty-state">
-            <h4 class="empty-state-title">${esc(biText('2 Numeric Factors Required', 'ต้องมีปัจจัยชนิดตัวเลขอย่างน้อย 2 ปัจจัย'))}</h4>
-            <p>${esc(biText(
-              '2D Contour and 3D Surface plots require at least 2 numeric factors. Try One Factor or Interaction plots instead.',
-              'กราฟ Contour 2 มิติ และพื้นผิว 3 มิติต้องใช้ปัจจัยตัวเลขอย่างน้อย 2 ปัจจัย ลองใช้กราฟ One Factor หรือ Interaction แทน'
-            ))}</p>
-          </div>
-        `;
-        return;
-      }
-      if (sub === 'interaction' && factors.length < 2) {
-        destroySurface3d();
-        frameActionsEl.innerHTML = '';
-        graphCanvasHostEl.className = 'chart-svg-host';
-        graphCanvasHostEl.innerHTML = `
-          <div class="empty-state">
-            <h4 class="empty-state-title">${esc(biText('2 Factors Required', 'ต้องมีอย่างน้อย 2 ปัจจัย'))}</h4>
-            <p>${esc(biText('Interaction plots require at least 2 factors.', 'กราฟ Interaction ต้องใช้ปัจจัยอย่างน้อย 2 ปัจจัย'))}</p>
-          </div>
-        `;
-        return;
-      }
-      if (sub === 'cube' && factors.length < 3) {
-        destroySurface3d();
-        frameActionsEl.innerHTML = '';
-        graphCanvasHostEl.className = 'chart-svg-host';
-        graphCanvasHostEl.innerHTML = `
-          <div class="empty-state">
-            <h4 class="empty-state-title">${esc(biText('3 Factors Required', 'ต้องมีอย่างน้อย 3 ปัจจัย'))}</h4>
-            <p>${esc(biText('Cube plots require at least 3 factors.', 'กราฟลูกบาศก์ (Cube Plot) ต้องใช้ปัจจัยอย่างน้อย 3 ปัจจัย'))}</p>
-          </div>
-        `;
-        return;
-      }
-      if (sub === 'perturbation' && numIdx.length < 1) {
-        destroySurface3d();
-        frameActionsEl.innerHTML = '';
-        graphCanvasHostEl.className = 'chart-svg-host';
-        graphCanvasHostEl.innerHTML = `
-          <div class="empty-state">
-            <h4 class="empty-state-title">${esc(biText('Numeric Factor Required', 'ต้องมีปัจจัยชนิดตัวเลขอย่างน้อย 1 ปัจจัย'))}</h4>
-            <p>${esc(biText('Perturbation plots require at least 1 numeric factor.', 'กราฟ Perturbation ต้องใช้ปัจจัยตัวเลขอย่างน้อย 1 ปัจจัย'))}</p>
-          </div>
-        `;
-        return;
-      }
-
       const seq = ++graphReqSeq;
+
       if (!inPlaceUpdate) {
         setTabStatus(`<span class="glass-pill"><span class="loading-spinner"></span> ${esc(t('common.loading'))}</span>`);
       }
@@ -4025,13 +3972,15 @@ export function renderAnalysis(container, ctx) {
       }
 
       try {
-        const res = await api.modelGraphs(payload);
-        if (destroyed || seq !== graphReqSeq || activeTab !== 'model_graphs') return;
+        const res = await api.modelGraphs(payload, { signal });
+        if (destroyed || signal?.aborted || seq !== graphReqSeq || activeTab !== 'model_graphs') return;
         setTabStatus('');
         if (sub === 'perturbation') renderGraphControlsBar();
         paintGraphResult(res, inPlaceUpdate);
       } catch (err) {
-        if (destroyed || seq !== graphReqSeq) return;
+        if (isAbortError(err) || signal?.aborted || destroyed || seq !== graphReqSeq || activeTab !== 'model_graphs') {
+          return;
+        }
         setTabStatus('');
         destroySurface3d();
         graphCanvasHostEl.className = 'chart-svg-host';
@@ -4046,6 +3995,86 @@ export function renderAnalysis(container, ctx) {
           </div>
         `;
       }
+    });
+    activeGraphRunner = graphRunner;
+
+    function fetchAndRenderGraph(inPlaceUpdate = false) {
+      if (destroyed) return;
+      const sub = ui.graphSubTab;
+      const numIdx = getNumericFactorIndices(design);
+      const factors = design.factors || [];
+
+      if (sub === 'one_factor') {
+        ctx?.setAxisRoles?.({ x: ui.graphOneFactorIdx });
+      } else if (sub === 'interaction' && factors.length >= 2) {
+        ctx?.setAxisRoles?.({ x: ui.graphInterX, y: ui.graphInterTrace });
+      } else if (sub === 'cube' && factors.length >= 3) {
+        ctx?.setAxisRoles?.({ x: ui.graphCubeX, y: ui.graphCubeY, z: ui.graphCubeZ });
+      } else if ((sub === 'contour' || sub === 'surface3d') && numIdx.length >= 2) {
+        ctx?.setAxisRoles?.({ x: ui.graphFactorX, y: ui.graphFactorY });
+      } else {
+        ctx?.setAxisRoles?.({});
+      }
+
+      // Client-side feasibility checks for clean UX messaging
+      if ((sub === 'contour' || sub === 'surface3d') && numIdx.length < 2) {
+        graphRunner.cancel();
+        destroySurface3d();
+        frameActionsEl.innerHTML = '';
+        graphCanvasHostEl.className = 'chart-svg-host';
+        graphCanvasHostEl.style.height = '';
+        graphCanvasHostEl.innerHTML = `
+          <div class="empty-state">
+            <h4 class="empty-state-title">${esc(biText('2 Numeric Factors Required', 'ต้องมีปัจจัยชนิดตัวเลขอย่างน้อย 2 ปัจจัย'))}</h4>
+            <p>${esc(biText(
+              '2D Contour and 3D Surface plots require at least 2 numeric factors. Try One Factor or Interaction plots instead.',
+              'กราฟ Contour 2 มิติ และพื้นผิว 3 มิติต้องใช้ปัจจัยตัวเลขอย่างน้อย 2 ปัจจัย ลองใช้กราฟ One Factor หรือ Interaction แทน'
+            ))}</p>
+          </div>
+        `;
+        return;
+      }
+      if (sub === 'interaction' && factors.length < 2) {
+        graphRunner.cancel();
+        destroySurface3d();
+        frameActionsEl.innerHTML = '';
+        graphCanvasHostEl.className = 'chart-svg-host';
+        graphCanvasHostEl.innerHTML = `
+          <div class="empty-state">
+            <h4 class="empty-state-title">${esc(biText('2 Factors Required', 'ต้องมีอย่างน้อย 2 ปัจจัย'))}</h4>
+            <p>${esc(biText('Interaction plots require at least 2 factors.', 'กราฟ Interaction ต้องใช้ปัจจัยอย่างน้อย 2 ปัจจัย'))}</p>
+          </div>
+        `;
+        return;
+      }
+      if (sub === 'cube' && factors.length < 3) {
+        graphRunner.cancel();
+        destroySurface3d();
+        frameActionsEl.innerHTML = '';
+        graphCanvasHostEl.className = 'chart-svg-host';
+        graphCanvasHostEl.innerHTML = `
+          <div class="empty-state">
+            <h4 class="empty-state-title">${esc(biText('3 Factors Required', 'ต้องมีอย่างน้อย 3 ปัจจัย'))}</h4>
+            <p>${esc(biText('Cube plots require at least 3 factors.', 'กราฟลูกบาศก์ (Cube Plot) ต้องใช้ปัจจัยอย่างน้อย 3 ปัจจัย'))}</p>
+          </div>
+        `;
+        return;
+      }
+      if (sub === 'perturbation' && numIdx.length < 1) {
+        graphRunner.cancel();
+        destroySurface3d();
+        frameActionsEl.innerHTML = '';
+        graphCanvasHostEl.className = 'chart-svg-host';
+        graphCanvasHostEl.innerHTML = `
+          <div class="empty-state">
+            <h4 class="empty-state-title">${esc(biText('Numeric Factor Required', 'ต้องมีปัจจัยชนิดตัวเลขอย่างน้อย 1 ปัจจัย'))}</h4>
+            <p>${esc(biText('Perturbation plots require at least 1 numeric factor.', 'กราฟ Perturbation ต้องใช้ปัจจัยตัวเลขอย่างน้อย 1 ปัจจัย'))}</p>
+          </div>
+        `;
+        return;
+      }
+
+      graphRunner(inPlaceUpdate);
     }
 
     // Wire sub-tab switching
@@ -4072,10 +4101,8 @@ export function renderAnalysis(container, ctx) {
     fetchAndRenderGraph(false);
   }
 
-  let liveModelGraphRefresh = null;
-
   // -------------------------------------------------------------------------
-  // Real-Time Factors Tool Subscription (~70ms debounce) & Theme Listener
+  // Real-Time Factors Tool Subscription (coalesced + AbortSignal) & Theme Listener
   // -------------------------------------------------------------------------
 
   const unsubHeld =
@@ -4085,10 +4112,10 @@ export function renderAnalysis(container, ctx) {
           if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
           heldDebounceTimer = setTimeout(() => {
             heldDebounceTimer = null;
-            if (typeof liveModelGraphRefresh === 'function') {
+            if (!destroyed && activeTab === 'model_graphs' && typeof liveModelGraphRefresh === 'function') {
               liveModelGraphRefresh();
             }
-          }, 70);
+          }, 40);
         })
       : null;
 
@@ -4117,7 +4144,8 @@ export function renderAnalysis(container, ctx) {
   return function cleanupAnalysis() {
     destroyed = true;
     liveModelGraphRefresh = null;
-    if (heldDebounceTimer) clearTimeout(heldDebounceTimer);
+    cancelModelGraphRunner();
+    activeGraphRunner = null;
     if (typeof unsubHeld === 'function') {
       try {
         unsubHeld();

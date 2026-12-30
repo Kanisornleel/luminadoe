@@ -1,12 +1,12 @@
 use crate::coding::{
-    build_design_matrix, encode_factor_value, encode_prediction_row, expand_term_row,
-    group_replicates, ColumnGroup,
+    build_design_matrix, encode_factor_value, expand_term_row, group_replicates, ColumnGroup,
+    PredictionRowEncoder,
 };
 use crate::error::{DoeError, DoeResult};
 use crate::math::linalg::{
-    correlation_matrix, detect_column_aliases, dot, mean, Matrix, Svd, DEFAULT_RANK_TOL,
+    correlation_matrix, detect_column_aliases, dot, fit_ols_ss_only_cols, mean, Matrix, Svd,
+    DEFAULT_RANK_TOL,
 };
-use crate::math::optim::halton_points;
 use crate::math::stats::{f_inv, noncentral_f_sf};
 use crate::types::{DesignTable, FactorType, FactorValue, ModelTerm, RunRow};
 
@@ -178,8 +178,8 @@ pub fn evaluate_design(
         let mut blk_cols = Vec::with_capacity(1 + enc.block_col_indices.len());
         blk_cols.push(0);
         blk_cols.extend_from_slice(&enc.block_col_indices);
-        let x_blk = enc.x.select_cols(&blk_cols);
-        Svd::decompose(&x_blk).rank(DEFAULT_RANK_TOL)
+        let zeros = vec![0.0_f64; n];
+        fit_ols_ss_only_cols(&enc.x, &blk_cols, &zeros)?.1
     } else {
         1
     };
@@ -528,48 +528,51 @@ fn compute_higher_order_aliases(
         return Ok(Vec::new());
     }
 
-    // Encode factor values for all active runs once
-    let mut encoded_rows: Vec<Vec<Vec<f64>>> = Vec::with_capacity(active_row_indices.len());
-    for &ridx in active_row_indices {
-        let row = &table.rows[ridx];
-        let mut enc_f = Vec::with_capacity(k);
-        for (f, fv) in table.factors.iter().zip(row.factors.iter()) {
-            enc_f.push(encode_factor_value(f, fv)?);
+    // Build candidate column labels once from the first active run
+    let first_row = &table.rows[active_row_indices[0]];
+    let mut first_enc = Vec::with_capacity(k);
+    for (f, fv) in table.factors.iter().zip(first_row.factors.iter()) {
+        first_enc.push(encode_factor_value(f, fv)?);
+    }
+    let mut cand_labels: Vec<String> = Vec::with_capacity(candidates.len());
+    for cand in &candidates {
+        let (_, meta_pairs) = expand_term_row(&table.factors, cand, &first_enc);
+        for (lbl, _) in meta_pairs {
+            cand_labels.push(lbl);
         }
-        encoded_rows.push(enc_f);
     }
 
+    // Evaluate all candidate columns across all active runs with zero inner-loop String allocations
+    let cand_encoder = PredictionRowEncoder::new(&table.factors, &candidates, 0, false)?;
     let n = active_row_indices.len();
+    let total_subcols = cand_encoder.num_cols() - 1;
+    debug_assert_eq!(cand_labels.len(), total_subcols);
+    let mut subcols: Vec<Vec<f64>> = vec![vec![0.0_f64; n]; total_subcols];
+    let mut row_buf = vec![0.0_f64; cand_encoder.num_cols()];
+    for (row_i, &ridx) in active_row_indices.iter().enumerate() {
+        cand_encoder.encode_into(&table.rows[ridx].factors, &mut row_buf)?;
+        for (sc, col_vec) in subcols.iter_mut().enumerate() {
+            col_vec[row_i] = row_buf[1 + sc];
+        }
+    }
+
     let p_indep = indep_cols.len();
     // Accumulate per-estimable-column aliases: aliases_by_pos[pos] = Vec<(extra_label, coeff)>
     let mut aliases_by_pos: Vec<Vec<(String, f64)>> = vec![Vec::new(); p_indep];
 
-    for cand in &candidates {
-        let (_, meta_pairs) = expand_term_row(&table.factors, cand, &encoded_rows[0]);
-        let n_subcols = meta_pairs.len();
-        let mut subcols: Vec<Vec<f64>> = vec![Vec::with_capacity(n); n_subcols];
-        for enc_row in &encoded_rows {
-            let (vals, _) = expand_term_row(&table.factors, cand, enc_row);
-            for (sc, &v) in vals.iter().enumerate() {
-                subcols[sc].push(v);
-            }
+    for (cand_label, col_vec) in cand_labels.iter().zip(subcols.into_iter()) {
+        let norm_sq = dot(&col_vec, &col_vec);
+        if norm_sq < 1e-12 {
+            continue;
         }
-
-        for (sc, col_vec) in subcols.into_iter().enumerate() {
-            let norm_sq = dot(&col_vec, &col_vec);
-            if norm_sq < 1e-12 {
+        let coeffs = svd_indep.solve_ols(&col_vec, DEFAULT_RANK_TOL);
+        for (pos, &c) in coeffs.iter().enumerate() {
+            let col_idx = indep_cols[pos];
+            if matches!(columns[col_idx].group, ColumnGroup::Intercept) {
                 continue;
             }
-            let coeffs = svd_indep.solve_ols(&col_vec, DEFAULT_RANK_TOL);
-            let cand_label = &meta_pairs[sc].0;
-            for (pos, &c) in coeffs.iter().enumerate() {
-                let col_idx = indep_cols[pos];
-                if matches!(columns[col_idx].group, ColumnGroup::Intercept) {
-                    continue;
-                }
-                if c.abs() > HIGHER_ORDER_ALIAS_MIN_COEFF {
-                    aliases_by_pos[pos].push((cand_label.clone(), c));
-                }
+            if c.abs() > HIGHER_ORDER_ALIAS_MIN_COEFF {
+                aliases_by_pos[pos].push((cand_label.clone(), c));
             }
         }
     }
@@ -637,6 +640,61 @@ fn build_correlation_map(
     }
 }
 
+const HALTON_PRIMES: [usize; 25] = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+];
+
+#[inline(always)]
+fn vdc_const<const BASE: usize>(mut n: usize) -> f64 {
+    let mut vdc = 0.0_f64;
+    let mut denom = 1.0_f64;
+    let bf = BASE as f64;
+    while n > 0 {
+        denom *= bf;
+        vdc += (n % BASE) as f64 / denom;
+        n /= BASE;
+    }
+    vdc
+}
+
+#[inline]
+fn halton_coord(n: usize, dim_idx: usize) -> f64 {
+    match HALTON_PRIMES[dim_idx % HALTON_PRIMES.len()] {
+        2 => vdc_const::<2>(n),
+        3 => vdc_const::<3>(n),
+        5 => vdc_const::<5>(n),
+        7 => vdc_const::<7>(n),
+        11 => vdc_const::<11>(n),
+        13 => vdc_const::<13>(n),
+        17 => vdc_const::<17>(n),
+        19 => vdc_const::<19>(n),
+        23 => vdc_const::<23>(n),
+        29 => vdc_const::<29>(n),
+        31 => vdc_const::<31>(n),
+        37 => vdc_const::<37>(n),
+        41 => vdc_const::<41>(n),
+        43 => vdc_const::<43>(n),
+        47 => vdc_const::<47>(n),
+        53 => vdc_const::<53>(n),
+        59 => vdc_const::<59>(n),
+        61 => vdc_const::<61>(n),
+        67 => vdc_const::<67>(n),
+        71 => vdc_const::<71>(n),
+        73 => vdc_const::<73>(n),
+        79 => vdc_const::<79>(n),
+        83 => vdc_const::<83>(n),
+        89 => vdc_const::<89>(n),
+        97 => vdc_const::<97>(n),
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FdsFactorKind {
+    Numeric { zero_range: bool },
+    Categoric { num_levels: usize },
+}
+
 fn compute_fds_curve(
     table: &DesignTable,
     terms: &[ModelTerm],
@@ -657,33 +715,51 @@ fn compute_fds_curve(
         }
     }
 
-    let pts = halton_points(fds_samples, k.max(1));
-    let mut se_values = Vec::with_capacity(fds_samples);
-    let mut factor_vals: Vec<FactorValue> = Vec::with_capacity(k);
-    let mut x_indep_row = vec![0.0; indep_cols.len()];
+    let encoder = PredictionRowEncoder::new(&table.factors, terms, num_block_cols, false)?;
+    let factor_kinds: Vec<FdsFactorKind> = table
+        .factors
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| match &f.kind {
+            FactorType::Numeric { .. } => FdsFactorKind::Numeric {
+                zero_range: encoder.is_zero_range_numeric(fi),
+            },
+            FactorType::Categoric { levels } => FdsFactorKind::Categoric {
+                num_levels: levels.len(),
+            },
+        })
+        .collect();
 
-    for pt in &pts {
-        factor_vals.clear();
-        for (fi, f) in table.factors.iter().enumerate() {
-            let u = pt[fi];
-            match &f.kind {
-                FactorType::Numeric { .. } => {
-                    let coded = 2.0 * u - 1.0;
-                    let actual = f.decode_numeric(coded).unwrap_or(0.0);
-                    factor_vals.push(FactorValue::Numeric(actual));
+    let mut se_values = Vec::with_capacity(fds_samples);
+    let mut coded_buf = vec![0.0_f64; k];
+    let mut cat_buf = vec![0usize; k];
+    let mut full_row = vec![0.0_f64; encoder.num_cols()];
+    let mut x_indep_row = vec![0.0_f64; indep_cols.len()];
+    let is_identity_indep = indep_cols.len() == encoder.num_cols()
+        && indep_cols.iter().enumerate().all(|(i, &c)| i == c);
+
+    for sample_idx in 1..=fds_samples {
+        let n_seq = sample_idx + 17;
+        for (fi, &kind) in factor_kinds.iter().enumerate() {
+            let u = halton_coord(n_seq, fi);
+            match kind {
+                FdsFactorKind::Numeric { zero_range } => {
+                    coded_buf[fi] = if zero_range { 0.0 } else { 2.0 * u - 1.0 };
                 }
-                FactorType::Categoric { levels } => {
-                    let idx = ((u * levels.len() as f64).floor() as usize).min(levels.len() - 1);
-                    factor_vals.push(FactorValue::Categoric(levels[idx].clone()));
+                FdsFactorKind::Categoric { num_levels } => {
+                    cat_buf[fi] = ((u * num_levels as f64).floor() as usize).min(num_levels - 1);
                 }
             }
         }
-        let full_row =
-            encode_prediction_row(&table.factors, terms, &factor_vals, num_block_cols, false)?;
-        for (pos, &col_idx) in indep_cols.iter().enumerate() {
-            x_indep_row[pos] = full_row[col_idx];
-        }
-        let v = xtx_pinv.quad_form(&x_indep_row)?.max(0.0);
+        encoder.encode_coded_into(&coded_buf, &cat_buf, &mut full_row)?;
+        let v = if is_identity_indep {
+            xtx_pinv.quad_form_sym(&full_row)?.max(0.0)
+        } else {
+            for (pos, &col_idx) in indep_cols.iter().enumerate() {
+                x_indep_row[pos] = full_row[col_idx];
+            }
+            xtx_pinv.quad_form_sym(&x_indep_row)?.max(0.0)
+        };
         se_values.push(v.sqrt());
     }
 
@@ -787,39 +863,34 @@ fn compute_se_surface_grid(
         )));
     }
 
-    // Build held factor values
-    let mut base_vals = if req.held_values.is_empty() {
-        let mut defaults = Vec::with_capacity(table.factors.len());
+    let encoder = PredictionRowEncoder::new(&table.factors, &req.terms, num_block_cols, false)?;
+    let k = table.factors.len();
+    let mut coded_buf = vec![0.0_f64; k];
+    let mut cat_buf = vec![0usize; k];
+
+    // Prepare held factor values in coded/index form once
+    if req.held_values.is_empty() {
         for f in &table.factors {
-            match &f.kind {
-                FactorType::Numeric { low, high } => {
-                    defaults.push(FactorValue::Numeric(0.5 * (low + high)));
-                }
-                FactorType::Categoric { levels } => {
-                    let first = levels.first().ok_or_else(|| {
-                        DoeError::InvalidInput(format!(
-                            "Categoric factor '{}' has no levels",
-                            f.name
-                        ))
-                    })?;
-                    defaults.push(FactorValue::Categoric(first.clone()));
+            if let FactorType::Categoric { levels } = &f.kind {
+                if levels.is_empty() {
+                    return Err(DoeError::InvalidInput(format!(
+                        "Categoric factor '{}' has no levels",
+                        f.name
+                    )));
                 }
             }
         }
-        defaults
+        // Numeric midpoints encode to 0.0; categoric defaults use first level index 0.
     } else {
-        if req.held_values.len() != table.factors.len() {
+        if req.held_values.len() != k {
             return Err(DoeError::InvalidInput(format!(
                 "held_values length ({}) != number of factors ({})",
                 req.held_values.len(),
-                table.factors.len()
+                k
             )));
         }
-        for (f, fv) in table.factors.iter().zip(req.held_values.iter()) {
-            encode_factor_value(f, fv)?;
-        }
-        req.held_values.clone()
-    };
+        encoder.prepare_factor_buffers(&req.held_values, &mut coded_buf, &mut cat_buf)?;
+    }
 
     let (low_x, high_x) = match table.factors[fi].kind {
         FactorType::Numeric { low, high } => (low, high),
@@ -837,28 +908,38 @@ fn compute_se_surface_grid(
     let y_values: Vec<f64> = (0..res)
         .map(|iy| low_y + (high_y - low_y) * (iy as f64) / denom)
         .collect();
+    let x_coded: Vec<f64> = x_values
+        .iter()
+        .map(|&xv| encoder.encode_numeric_value(fi, xv))
+        .collect();
+    let y_coded: Vec<f64> = y_values
+        .iter()
+        .map(|&yv| encoder.encode_numeric_value(fj, yv))
+        .collect();
 
     let mut se_grid = Vec::with_capacity(res);
     let mut se_min = f64::INFINITY;
     let mut se_max = f64::NEG_INFINITY;
-    let mut x_indep_row = vec![0.0; indep_cols.len()];
+    let mut full_row = vec![0.0_f64; encoder.num_cols()];
+    let mut x_indep_row = vec![0.0_f64; indep_cols.len()];
+    let is_identity_indep = indep_cols.len() == encoder.num_cols()
+        && indep_cols.iter().enumerate().all(|(i, &c)| i == c);
 
-    for &yv in &y_values {
-        base_vals[fj] = FactorValue::Numeric(yv);
+    for &yc in &y_coded {
+        coded_buf[fj] = yc;
         let mut row_vals = Vec::with_capacity(res);
-        for &xv in &x_values {
-            base_vals[fi] = FactorValue::Numeric(xv);
-            let full_row = encode_prediction_row(
-                &table.factors,
-                &req.terms,
-                &base_vals,
-                num_block_cols,
-                false,
-            )?;
-            for (pos, &col_idx) in indep_cols.iter().enumerate() {
-                x_indep_row[pos] = full_row[col_idx];
-            }
-            let se = xtx_pinv.quad_form(&x_indep_row)?.max(0.0).sqrt();
+        for &xc in &x_coded {
+            coded_buf[fi] = xc;
+            encoder.encode_coded_into(&coded_buf, &cat_buf, &mut full_row)?;
+            let quad = if is_identity_indep {
+                xtx_pinv.quad_form_sym(&full_row)?
+            } else {
+                for (pos, &col_idx) in indep_cols.iter().enumerate() {
+                    x_indep_row[pos] = full_row[col_idx];
+                }
+                xtx_pinv.quad_form_sym(&x_indep_row)?
+            };
+            let se = quad.max(0.0).sqrt();
             if se < se_min {
                 se_min = se;
             }
