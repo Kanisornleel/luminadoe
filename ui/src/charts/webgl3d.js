@@ -1517,7 +1517,7 @@ function createWebGL2Backend(canvas) {
   } catch {
     gl = null;
   }
-  if (!gl) return null;
+  if (!gl || gl.isContextLost()) return null;
 
   const surfaceProg = linkProgram(gl, SURFACE_VS, SURFACE_FS);
   const lineProg = linkProgram(gl, LINE_VS, LINE_FS);
@@ -1526,6 +1526,13 @@ function createWebGL2Backend(canvas) {
     if (surfaceProg) gl.deleteProgram(surfaceProg);
     if (lineProg) gl.deleteProgram(lineProg);
     if (sphereProg) gl.deleteProgram(sphereProg);
+    try {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {
+      // ignore if extension unavailable
+    }
+    canvas.width = 0;
+    canvas.height = 0;
     return null;
   }
 
@@ -1631,13 +1638,14 @@ function createWebGL2Backend(canvas) {
   let indexCount = 0;
 
   function uploadColormap(name) {
+    if (gl.isContextLost()) return;
     const lut = getColormapLUT(name);
     gl.bindTexture(gl.TEXTURE_2D, cmapTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, lut);
   }
 
   function uploadScene(scene) {
-    if (!scene || !scene.valid) {
+    if (!scene || !scene.valid || gl.isContextLost()) {
       indexCount = 0;
       return;
     }
@@ -1856,32 +1864,140 @@ function createWebGL2Backend(canvas) {
     return true;
   }
 
-  function destroy() {
+  function isContextLost() {
+    return gl.isContextLost();
+  }
+
+  function resetForPool() {
+    indexCount = 0;
     if (gl.isContextLost()) return;
-    gl.deleteTexture(cmapTex);
-    gl.deleteBuffer(surfaceVBO);
-    gl.deleteBuffer(surfaceEBO);
-    gl.deleteBuffer(floorVBO);
-    gl.deleteBuffer(lineVBO);
-    gl.deleteBuffer(sphereVBO);
-    gl.deleteBuffer(sphereEBO);
-    gl.deleteVertexArray(surfaceVAO);
-    gl.deleteVertexArray(floorVAO);
-    gl.deleteVertexArray(lineVAO);
-    gl.deleteVertexArray(sphereVAO);
-    gl.deleteProgram(surfaceProg);
-    gl.deleteProgram(lineProg);
-    gl.deleteProgram(sphereProg);
+    gl.bindVertexArray(null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clearDepth(1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  }
+
+  function destroy(destroyOpts = {}) {
+    const loseContext = destroyOpts?.loseContext !== false;
+    indexCount = 0;
+    if (!gl.isContextLost()) {
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.useProgram(null);
+      gl.deleteTexture(cmapTex);
+      gl.deleteBuffer(surfaceVBO);
+      gl.deleteBuffer(surfaceEBO);
+      gl.deleteBuffer(floorVBO);
+      gl.deleteBuffer(lineVBO);
+      gl.deleteBuffer(sphereVBO);
+      gl.deleteBuffer(sphereEBO);
+      gl.deleteVertexArray(surfaceVAO);
+      gl.deleteVertexArray(floorVAO);
+      gl.deleteVertexArray(lineVAO);
+      gl.deleteVertexArray(sphereVAO);
+      gl.deleteProgram(surfaceProg);
+      gl.deleteProgram(lineProg);
+      gl.deleteProgram(sphereProg);
+      if (loseContext) {
+        try {
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+        } catch {
+          // ignore if extension unavailable
+        }
+      }
+    }
+    canvas.width = 0;
+    canvas.height = 0;
   }
 
   return {
     type: "webgl2",
     maxDim,
+    isContextLost,
     uploadColormap,
     uploadScene,
     render,
+    resetForPool,
     destroy,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Single-Slot Reusable WebGL2 Surface Pool
+// ---------------------------------------------------------------------------
+
+/** @type {{ canvas: HTMLCanvasElement, backend: ReturnType<typeof createWebGL2Backend>, inUse: boolean } | null} */
+let webgl2Pool = null;
+let pageHideHooked = false;
+
+function disposeWebGL2Resources(canvas, backend) {
+  if (backend && typeof backend.destroy === "function") {
+    backend.destroy({ loseContext: true });
+  }
+  if (canvas) {
+    canvas.width = 0;
+    canvas.height = 0;
+    if (canvas.parentNode) {
+      canvas.remove();
+    }
+  }
+}
+
+/**
+ * Cleanly destroy and release the module-level pooled WebGL2 context (if any).
+ * Automatically invoked on page unload (`pagehide`) and exported for tests.
+ */
+export function releaseWebGL2Pool() {
+  const entry = webgl2Pool;
+  if (!entry) return;
+  webgl2Pool = null;
+  entry.inUse = false;
+  disposeWebGL2Resources(entry.canvas, entry.backend);
+}
+
+function ensurePageHideHook() {
+  if (pageHideHooked || typeof window === "undefined") return;
+  pageHideHooked = true;
+  window.addEventListener("pagehide", (event) => {
+    if (event && event.persisted && webgl2Pool && webgl2Pool.inUse) return;
+    releaseWebGL2Pool();
+  });
+}
+
+function acquireWebGL2Surface() {
+  ensurePageHideHook();
+
+  if (webgl2Pool && !webgl2Pool.inUse) {
+    if (webgl2Pool.backend && !webgl2Pool.backend.isContextLost()) {
+      webgl2Pool.inUse = true;
+      const canvas = webgl2Pool.canvas;
+      canvas.className = "doe-s3d-canvas doe-s3d-surface";
+      canvas.removeAttribute("style");
+      return { canvas, backend: webgl2Pool.backend, poolEntry: webgl2Pool };
+    }
+    // Idle pooled context was lost — evict & dispose before creating a fresh slot
+    releaseWebGL2Pool();
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.className = "doe-s3d-canvas doe-s3d-surface";
+  const backend = createWebGL2Backend(canvas);
+  if (!backend) {
+    canvas.width = 0;
+    canvas.height = 0;
+    return null;
+  }
+
+  if (!webgl2Pool) {
+    webgl2Pool = { canvas, backend, inUse: true };
+    return { canvas, backend, poolEntry: webgl2Pool };
+  }
+
+  // Pooled slot is currently occupied (e.g., two 3D surfaces mounted simultaneously)
+  return { canvas, backend, poolEntry: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -2586,8 +2702,28 @@ export function createSurface3D(container, data, options = {}) {
   root.setAttribute("role", "img");
   root.setAttribute("aria-label", "Interactive 3D Response Surface Plot");
 
-  const surfaceCanvas = document.createElement("canvas");
-  surfaceCanvas.className = "doe-s3d-canvas doe-s3d-surface";
+  let poolEntry = null;
+  let webglBackend = null;
+  let surfaceCanvas = null;
+  let fallbackCanvas = null;
+  let backend = null;
+
+  if (!opts.forceFallback2D) {
+    const acquired = acquireWebGL2Surface();
+    if (acquired) {
+      surfaceCanvas = acquired.canvas;
+      backend = acquired.backend;
+      webglBackend = acquired.backend;
+      poolEntry = acquired.poolEntry;
+    }
+  }
+
+  if (!backend) {
+    surfaceCanvas = document.createElement("canvas");
+    surfaceCanvas.className = "doe-s3d-canvas doe-s3d-surface";
+    backend = createCanvas2DBackend(surfaceCanvas);
+  }
+
   const overlayCanvas = document.createElement("canvas");
   overlayCanvas.className = "doe-s3d-canvas doe-s3d-overlay";
   const overlayCtx = overlayCanvas.getContext("2d");
@@ -2635,11 +2771,6 @@ export function createSurface3D(container, data, options = {}) {
 
   container.appendChild(root);
 
-  // Initialize Primary WebGL2 Backend with seamless 2D Canvas Painter's Fallback
-  let backend = !opts.forceFallback2D ? createWebGL2Backend(surfaceCanvas) : null;
-  if (!backend) {
-    backend = createCanvas2DBackend(surfaceCanvas);
-  }
   root.dataset.backend = backend.type;
 
   let currentRawData = data;
@@ -2710,14 +2841,41 @@ export function createSurface3D(container, data, options = {}) {
       .replace(/"/g, "&quot;");
   }
 
+  function syncCanvasSize(pxW, pxH) {
+    if (surfaceCanvas.width !== pxW) surfaceCanvas.width = pxW;
+    if (surfaceCanvas.height !== pxH) surfaceCanvas.height = pxH;
+    if (fallbackCanvas) {
+      if (fallbackCanvas.width !== pxW) fallbackCanvas.width = pxW;
+      if (fallbackCanvas.height !== pxH) fallbackCanvas.height = pxH;
+    }
+    if (overlayCanvas.width !== pxW) overlayCanvas.width = pxW;
+    if (overlayCanvas.height !== pxH) overlayCanvas.height = pxH;
+  }
+
+  function switchToFallback2D() {
+    if (backend.type !== "webgl2") return;
+    if (!fallbackCanvas) {
+      fallbackCanvas = document.createElement("canvas");
+      fallbackCanvas.className = "doe-s3d-canvas doe-s3d-surface-fallback";
+      root.insertBefore(fallbackCanvas, overlayCanvas);
+    }
+    const pxW = Math.max(1, surfaceCanvas.width || Math.round((cssW || 640) * dpr));
+    const pxH = Math.max(1, surfaceCanvas.height || Math.round((cssH || 440) * dpr));
+    fallbackCanvas.width = pxW;
+    fallbackCanvas.height = pxH;
+    surfaceCanvas.style.visibility = "hidden";
+    backend = createCanvas2DBackend(fallbackCanvas);
+    root.dataset.backend = backend.type;
+  }
+
   function resize() {
-    if (destroyed) return;
+    if (destroyed) return false;
     const rect = root.getBoundingClientRect();
     const w = Math.floor(rect.width || container.clientWidth || 640);
     const h = Math.floor(rect.height || container.clientHeight || 440);
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return false;
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    if (w === cssW && h === cssH && nextDpr === dpr) return;
+    if (w === cssW && h === cssH && nextDpr === dpr) return false;
 
     cssW = w;
     cssH = h;
@@ -2725,11 +2883,9 @@ export function createSurface3D(container, data, options = {}) {
 
     const pxW = Math.max(1, Math.round(cssW * dpr));
     const pxH = Math.max(1, Math.round(cssH * dpr));
-    surfaceCanvas.width = pxW;
-    surfaceCanvas.height = pxH;
-    overlayCanvas.width = pxW;
-    overlayCanvas.height = pxH;
+    syncCanvasSize(pxW, pxH);
     renderNow();
+    return true;
   }
 
   function renderNow() {
@@ -2740,10 +2896,7 @@ export function createSurface3D(container, data, options = {}) {
       cssH = Math.floor(rect.height || container.clientHeight || 440);
       if (cssW <= 0 || cssH <= 0) return;
       dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-      surfaceCanvas.width = Math.round(cssW * dpr);
-      surfaceCanvas.height = Math.round(cssH * dpr);
-      overlayCanvas.width = Math.round(cssW * dpr);
-      overlayCanvas.height = Math.round(cssH * dpr);
+      syncCanvasSize(Math.max(1, Math.round(cssW * dpr)), Math.max(1, Math.round(cssH * dpr)));
     }
 
     if (!scene || !scene.valid) {
@@ -2758,8 +2911,7 @@ export function createSurface3D(container, data, options = {}) {
     const ok = backend.render(scene, lastCamState, opts, palette, false);
     if (!ok && backend.type === "webgl2") {
       // Seamless runtime fallback if GPU context fails
-      backend = createCanvas2DBackend(surfaceCanvas);
-      root.dataset.backend = backend.type;
+      switchToFallback2D();
       backend.render(scene, lastCamState, opts, palette, false);
     }
     if (overlayCtx) {
@@ -3011,10 +3163,10 @@ export function createSurface3D(container, data, options = {}) {
 
   function onContextLost(e) {
     e.preventDefault();
+    if (destroyed) return;
     if (backend.type === "webgl2") {
-      // Keep rendering via Canvas2D fallback while context is lost
-      backend = createCanvas2DBackend(surfaceCanvas);
-      root.dataset.backend = backend.type;
+      // Keep rendering via a dedicated Canvas2D fallback while context is lost
+      switchToFallback2D();
       scheduleRender();
     }
   }
@@ -3024,9 +3176,23 @@ export function createSurface3D(container, data, options = {}) {
     const restored = createWebGL2Backend(surfaceCanvas);
     if (restored) {
       backend = restored;
+      webglBackend = restored;
+      if (poolEntry && webgl2Pool === poolEntry) {
+        poolEntry.backend = restored;
+      }
+      if (fallbackCanvas) {
+        fallbackCanvas.width = 0;
+        fallbackCanvas.height = 0;
+        fallbackCanvas.remove();
+        fallbackCanvas = null;
+      }
+      surfaceCanvas.style.visibility = "";
       root.dataset.backend = backend.type;
       backend.uploadColormap(opts.colormap);
       backend.uploadScene(scene);
+      if (cssW > 0 && cssH > 0) {
+        syncCanvasSize(Math.max(1, Math.round(cssW * dpr)), Math.max(1, Math.round(cssH * dpr)));
+      }
       scheduleRender();
     }
   }
@@ -3052,9 +3218,9 @@ export function createSurface3D(container, data, options = {}) {
     window.addEventListener("resize", onWindowResize);
   }
 
-  // Initial synchronous size & render
-  resize();
-  if (cssW > 0 && cssH > 0) renderNow();
+  // Initial synchronous size & render (single pass; avoid duplicate render when resize already rendered)
+  const didInitialRender = resize();
+  if (!didInitialRender && cssW > 0 && cssH > 0) renderNow();
 
   // -------------------------------------------------------------------------
   // Public Surface3DHandle Methods
@@ -3202,13 +3368,19 @@ export function createSurface3D(container, data, options = {}) {
       const prevW = surfaceCanvas.width;
       const prevH = surfaceCanvas.height;
       try {
-        surfaceCanvas.width = exportW;
-        surfaceCanvas.height = exportH;
-        backend.render(scene, exportCam, opts, pubPalette, true);
-        exportCtx.drawImage(surfaceCanvas, 0, 0, exportW, exportH);
+        if (surfaceCanvas.width !== exportW) surfaceCanvas.width = exportW;
+        if (surfaceCanvas.height !== exportH) surfaceCanvas.height = exportH;
+        const ok = backend.render(scene, exportCam, opts, pubPalette, true);
+        if (ok) {
+          exportCtx.drawImage(surfaceCanvas, 0, 0, exportW, exportH);
+        } else {
+          // Context lost mid-export: seamlessly render via 2D painter's fallback
+          const tmp2d = createCanvas2DBackend(exportCanvas);
+          tmp2d.renderToContext(exportCtx, baseW, baseH, capScale, scene, exportCam, opts, pubPalette, true);
+        }
       } finally {
-        surfaceCanvas.width = prevW;
-        surfaceCanvas.height = prevH;
+        if (surfaceCanvas.width !== prevW) surfaceCanvas.width = prevW;
+        if (surfaceCanvas.height !== prevH) surfaceCanvas.height = prevH;
         // Restore live view immediately before next paint
         renderNow();
       }
@@ -3223,8 +3395,12 @@ export function createSurface3D(container, data, options = {}) {
     const overlayOffCtx = overlayOffscreen.getContext("2d");
     renderOverlay2D(overlayOffCtx, baseW, baseH, capScale, scene, exportCam, opts, pubPalette, null);
     exportCtx.drawImage(overlayOffscreen, 0, 0, exportW, exportH);
+    overlayOffscreen.width = 0;
+    overlayOffscreen.height = 0;
 
     const dataUrl = exportCanvas.toDataURL("image/png");
+    exportCanvas.width = 0;
+    exportCanvas.height = 0;
 
     const shouldDownload =
       typeof filename === "string" &&
@@ -3243,11 +3419,24 @@ export function createSurface3D(container, data, options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    if (rafId) cancelAnimationFrame(rafId);
-    if (animRafId) cancelAnimationFrame(animRafId);
-    if (hoverRafId) cancelAnimationFrame(hoverRafId);
-    if (resizeObserver) resizeObserver.disconnect();
-    else window.removeEventListener("resize", onWindowResize);
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (animRafId) {
+      cancelAnimationFrame(animRafId);
+      animRafId = 0;
+    }
+    if (hoverRafId) {
+      cancelAnimationFrame(hoverRafId);
+      hoverRafId = 0;
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    } else {
+      window.removeEventListener("resize", onWindowResize);
+    }
 
     overlayCanvas.removeEventListener("pointerdown", onPointerDown);
     overlayCanvas.removeEventListener("pointermove", onPointerMove);
@@ -3260,7 +3449,53 @@ export function createSurface3D(container, data, options = {}) {
     surfaceCanvas.removeEventListener("webglcontextlost", onContextLost);
     surfaceCanvas.removeEventListener("webglcontextrestored", onContextRestored);
 
-    backend.destroy();
+    activePointers.clear();
+
+    // Release 2D overlay and any temporary fallback canvas backing stores
+    overlayCanvas.width = 0;
+    overlayCanvas.height = 0;
+    if (fallbackCanvas) {
+      fallbackCanvas.width = 0;
+      fallbackCanvas.height = 0;
+      fallbackCanvas.remove();
+      fallbackCanvas = null;
+    }
+
+    const ownsPool = Boolean(poolEntry && webgl2Pool === poolEntry);
+    const glHealthy = Boolean(
+      backend &&
+      backend.type === "webgl2" &&
+      typeof backend.isContextLost === "function" &&
+      !backend.isContextLost()
+    );
+
+    if (ownsPool && glHealthy) {
+      // Return healthy pooled WebGL2 canvas & compiled programs to the pool
+      surfaceCanvas.remove();
+      surfaceCanvas.removeAttribute("style");
+      backend.resetForPool();
+      poolEntry.inUse = false;
+    } else if (ownsPool) {
+      // Pooled context was lost or fell back to 2D — evict & fully dispose
+      webgl2Pool = null;
+      poolEntry.inUse = false;
+      disposeWebGL2Resources(surfaceCanvas, webglBackend || (backend?.type === "webgl2" ? backend : null));
+    } else if (webglBackend || backend?.type === "webgl2") {
+      // Standalone non-pooled WebGL2 backend — delete GL objects, loseContext, shrink canvas
+      disposeWebGL2Resources(surfaceCanvas, webglBackend || backend);
+    } else {
+      backend?.destroy();
+      surfaceCanvas.width = 0;
+      surfaceCanvas.height = 0;
+    }
+
+    // Release large transient references promptly for GC
+    currentRawData = null;
+    scene = null;
+    lastCamState = null;
+    hoverState = null;
+    pendingHoverCoords = null;
+
     root.remove();
   }
 

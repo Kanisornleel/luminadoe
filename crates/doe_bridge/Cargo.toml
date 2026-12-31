@@ -1,6 +1,6 @@
 [package]
 name = "doe_bridge"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 authors = ["LuminaDOE Contributors"]
 license = "MIT"

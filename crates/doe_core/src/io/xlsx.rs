@@ -5,10 +5,13 @@
 //! - Import reads both STORE and DEFLATE-compressed `.xlsx` files via [`crate::io::zip::ZipReader`]
 //!   and parses XML parts via [`crate::io::dxpx::parse_xml`].
 
+use std::collections::HashMap;
+
 use crate::anova::{AlertSeverity, AnovaReport, AnovaRow};
 use crate::error::{DoeError, DoeResult};
 use crate::io::csv::design_table_from_delimited_with_sep;
 use crate::io::dxpx::{parse_xml, XmlElement};
+use crate::io::json::write_f64_fast;
 use crate::io::zip::{ZipReader, ZipWriter};
 use crate::transform::transform_lhs_label;
 use crate::types::{DesignTable, FactorValue, PointType, SumOfSquaresType};
@@ -34,34 +37,130 @@ const STYLE_SECTION: u32 = 6;
 // XML & Excel Cell Reference Utilities
 // ============================================================================
 
-/// Escape text for XML text nodes and attributes, stripping illegal XML 1.0 control characters.
-pub(crate) fn escape_xml(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\t' | '\n' | '\r' => out.push(ch),
-            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
-            c => out.push(c),
+const XML_SPECIAL_BYTE: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        lut[i] = 1;
+        i += 1;
+    }
+    lut[b'\t' as usize] = 0;
+    lut[b'\n' as usize] = 0;
+    lut[b'\r' as usize] = 0;
+    lut[b'&' as usize] = 1;
+    lut[b'<' as usize] = 1;
+    lut[b'>' as usize] = 1;
+    lut[b'"' as usize] = 1;
+    lut[b'\'' as usize] = 1;
+    // Lead byte of U+FFFE (EF BF BE) and U+FFFF (EF BF BF)
+    lut[0xEF] = 1;
+    lut
+};
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// Write XML-escaped text directly into `out` using chunked slice copying,
+/// stripping illegal XML 1.0 control characters (`< 0x20` except `\t\n\r`, plus `U+FFFE`/`U+FFFF`).
+#[inline]
+pub(crate) fn write_xml_escaped(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if XML_SPECIAL_BYTE[b as usize] != 0 {
+            if b < 0x80 {
+                if i > chunk_start {
+                    out.push_str(&input[chunk_start..i]);
+                }
+                match b {
+                    b'&' => out.push_str("&amp;"),
+                    b'<' => out.push_str("&lt;"),
+                    b'>' => out.push_str("&gt;"),
+                    b'"' => out.push_str("&quot;"),
+                    b'\'' => out.push_str("&apos;"),
+                    _ => {} // illegal XML 1.0 control char (< 0x20) stripped
+                }
+                chunk_start = i + 1;
+                i += 1;
+            } else if i + 2 < len
+                && bytes[i + 1] == 0xBF
+                && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
+            {
+                if i > chunk_start {
+                    out.push_str(&input[chunk_start..i]);
+                }
+                chunk_start = i + 3;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
         }
     }
+    if chunk_start < len {
+        out.push_str(&input[chunk_start..]);
+    }
+}
+
+/// Escape text for XML text nodes and attributes, stripping illegal XML 1.0 control characters.
+#[cfg(test)]
+pub(crate) fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    write_xml_escaped(input, &mut out);
     out
+}
+
+/// Fast zero-allocation decimal writer for `usize` directly into `out`.
+#[inline]
+pub(crate) fn write_usize(mut v: usize, out: &mut String) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    while v >= 100 {
+        let rem = (v % 100) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if v >= 10 {
+        let rem = v * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[rem];
+        buf[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_xlsx_f64(val: f64, out: &mut String) {
+    write_f64_fast(val, out);
 }
 
 /// Convert a 0-based column index to Excel column letters (`0 -> "A"`, `25 -> "Z"`, `26 -> "AA"`).
 pub(crate) fn col_index_to_letters(col: usize) -> String {
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
     let mut n = col + 1;
-    let mut chars = Vec::new();
     while n > 0 {
         n -= 1;
-        chars.push((b'A' + (n % 26) as u8) as char);
+        pos -= 1;
+        buf[pos] = b'A' + (n % 26) as u8;
         n /= 26;
     }
-    chars.into_iter().rev().collect()
+    String::from_utf8_lossy(&buf[pos..]).into_owned()
 }
 
 /// Parse the 0-based column index from an Excel A1 cell reference (`"A1" -> 0`, `"AA12" -> 26`).
@@ -124,6 +223,152 @@ fn sanitize_sheet_name(raw: &str, existing: &[String]) -> String {
         }
     }
     format!("Sheet{}", existing.len() + 1)
+}
+
+// ============================================================================
+// OOXML Shared String Table (`xl/sharedStrings.xml`)
+// ============================================================================
+
+struct SharedStringTable {
+    index: HashMap<String, usize>,
+    strings: Vec<String>,
+    total_refs: usize,
+}
+
+impl SharedStringTable {
+    fn new() -> Self {
+        Self {
+            index: HashMap::with_capacity(64),
+            strings: Vec::with_capacity(64),
+            total_refs: 0,
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, s: &str) -> usize {
+        self.total_refs += 1;
+        if let Some(&idx) = self.index.get(s) {
+            return idx;
+        }
+        let idx = self.strings.len();
+        let owned = s.to_string();
+        self.strings.push(owned.clone());
+        self.index.insert(owned, idx);
+        idx
+    }
+
+    #[inline]
+    fn record_ref(&mut self) {
+        self.total_refs += 1;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+
+    fn to_xml(&self) -> String {
+        let est_bytes: usize = 192
+            + self
+                .strings
+                .iter()
+                .map(|s| s.len() + 24)
+                .sum::<usize>();
+        let mut xml = String::with_capacity(est_bytes);
+        xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+        xml.push_str(r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count=""#);
+        write_usize(self.total_refs, &mut xml);
+        xml.push_str(r#"" uniqueCount=""#);
+        write_usize(self.strings.len(), &mut xml);
+        xml.push_str(r#"">"#);
+        for s in &self.strings {
+            let preserve = s.starts_with(' ')
+                || s.ends_with(' ')
+                || s.contains('\n')
+                || s.contains('\t');
+            if preserve {
+                xml.push_str(r#"<si><t xml:space="preserve">"#);
+            } else {
+                xml.push_str("<si><t>");
+            }
+            write_xml_escaped(s, &mut xml);
+            xml.push_str("</t></si>");
+        }
+        xml.push_str("</sst>");
+        xml
+    }
+}
+
+#[inline]
+fn write_cell_shared_str(
+    xml: &mut String,
+    col_letters: &str,
+    row_num: usize,
+    sst_idx: usize,
+    style: u32,
+) {
+    xml.push_str(r#"<c r=""#);
+    xml.push_str(col_letters);
+    write_usize(row_num, xml);
+    if style == 0 {
+        xml.push_str(r#"" t="s"><v>"#);
+    } else {
+        xml.push_str(r#"" t="s" s=""#);
+        write_usize(style as usize, xml);
+        xml.push_str(r#""><v>"#);
+    }
+    write_usize(sst_idx, xml);
+    xml.push_str("</v></c>");
+}
+
+#[inline]
+fn write_cell_usize(
+    xml: &mut String,
+    col_letters: &str,
+    row_num: usize,
+    val: usize,
+    style: u32,
+) {
+    xml.push_str(r#"<c r=""#);
+    xml.push_str(col_letters);
+    write_usize(row_num, xml);
+    if style == 0 {
+        xml.push_str(r#""><v>"#);
+    } else {
+        xml.push_str(r#"" s=""#);
+        write_usize(style as usize, xml);
+        xml.push_str(r#""><v>"#);
+    }
+    write_usize(val, xml);
+    xml.push_str("</v></c>");
+}
+
+#[inline]
+fn write_cell_f64(
+    xml: &mut String,
+    col_letters: &str,
+    row_num: usize,
+    val: f64,
+    style: u32,
+    sst: &mut SharedStringTable,
+) {
+    if val.is_finite() {
+        xml.push_str(r#"<c r=""#);
+        xml.push_str(col_letters);
+        write_usize(row_num, xml);
+        if style == 0 {
+            xml.push_str(r#""><v>"#);
+        } else {
+            xml.push_str(r#"" s=""#);
+            write_usize(style as usize, xml);
+            xml.push_str(r#""><v>"#);
+        }
+        write_xlsx_f64(val, xml);
+        xml.push_str("</v></c>");
+    } else if val.is_infinite() {
+        let s = if val.is_sign_positive() { "Inf" } else { "-Inf" };
+        let idx = sst.intern(s);
+        write_cell_shared_str(xml, col_letters, row_num, idx, STYLE_NORMAL);
+    }
 }
 
 // ============================================================================
@@ -194,7 +439,7 @@ impl SheetBuilder {
         self.rows.push(Vec::new());
     }
 
-    fn into_xml(self) -> String {
+    fn into_xml(self, sst: &mut SharedStringTable) -> String {
         let max_cols = self.rows.iter().map(|r| r.len()).max().unwrap_or(1);
         let mut col_widths = vec![10usize; max_cols];
         for row in &self.rows {
@@ -206,7 +451,9 @@ impl SheetBuilder {
             }
         }
 
-        let mut xml = String::with_capacity(4096);
+        let col_letters: Vec<String> = (0..max_cols).map(col_index_to_letters).collect();
+        let est_cap = 512 + max_cols * 60 + self.rows.len() * max_cols * 40;
+        let mut xml = String::with_capacity(est_cap);
         xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
         xml.push_str(
             r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
@@ -216,10 +463,13 @@ impl SheetBuilder {
         xml.push_str("<cols>");
         for (i, &w) in col_widths.iter().enumerate() {
             let col_1 = i + 1;
-            xml.push_str(&format!(
-                r#"<col min="{}" max="{}" width="{}" customWidth="1"/>"#,
-                col_1, col_1, w
-            ));
+            xml.push_str(r#"<col min=""#);
+            write_usize(col_1, &mut xml);
+            xml.push_str(r#"" max=""#);
+            write_usize(col_1, &mut xml);
+            xml.push_str(r#"" width=""#);
+            write_usize(w, &mut xml);
+            xml.push_str(r#"" customWidth="1"/>"#);
         }
         xml.push_str("</cols>");
 
@@ -229,44 +479,22 @@ impl SheetBuilder {
             if row.is_empty() {
                 continue;
             }
-            xml.push_str(&format!(r#"<row r="{}">"#, r_num));
+            xml.push_str(r#"<row r=""#);
+            write_usize(r_num, &mut xml);
+            xml.push_str(r#"">"#);
             for (c_idx, cell) in row.into_iter().enumerate() {
-                let cell_ref = format!("{}{}", col_index_to_letters(c_idx), r_num);
+                let cl = &col_letters[c_idx];
                 match cell {
                     XlsxCell::Empty => {}
                     XlsxCell::Number { val, style } => {
-                        let clean_val = if val == 0.0 { 0.0 } else { val };
-                        if style == 0 {
-                            xml.push_str(&format!(r#"<c r="{}"><v>{}</v></c>"#, cell_ref, clean_val));
-                        } else {
-                            xml.push_str(&format!(
-                                r#"<c r="{}" s="{}"><v>{}</v></c>"#,
-                                cell_ref, style, clean_val
-                            ));
-                        }
+                        write_cell_f64(&mut xml, cl, r_num, val, style, sst);
                     }
                     XlsxCell::Text { text, style } => {
-                        let escaped = escape_xml(&text);
-                        let preserve = text.starts_with(' ')
-                            || text.ends_with(' ')
-                            || text.contains('\n')
-                            || text.contains('\t');
-                        let space_attr = if preserve {
-                            r#" xml:space="preserve""#
-                        } else {
-                            ""
-                        };
-                        if style == 0 {
-                            xml.push_str(&format!(
-                                r#"<c r="{}" t="inlineStr"><is><t{}>{}</t></is></c>"#,
-                                cell_ref, space_attr, escaped
-                            ));
-                        } else {
-                            xml.push_str(&format!(
-                                r#"<c r="{}" t="inlineStr" s="{}"><is><t{}>{}</t></is></c>"#,
-                                cell_ref, style, space_attr, escaped
-                            ));
+                        if text.is_empty() && style == STYLE_NORMAL {
+                            continue;
                         }
+                        let idx = sst.intern(&text);
+                        write_cell_shared_str(&mut xml, cl, r_num, idx, style);
                     }
                 }
             }
@@ -282,22 +510,29 @@ impl SheetBuilder {
 // OOXML Package Builders (.xlsx Export)
 // ============================================================================
 
-fn build_content_types_xml(sheet_count: usize) -> String {
-    let mut xml = String::new();
+fn build_content_types_xml_with_sst(sheet_count: usize, has_shared_strings: bool) -> String {
+    let mut xml = String::with_capacity(512 + sheet_count * 140);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     xml.push_str(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#);
     xml.push_str(r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#);
     xml.push_str(r#"<Default Extension="xml" ContentType="application/xml"/>"#);
     xml.push_str(r#"<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#);
     xml.push_str(r#"<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>"#);
+    if has_shared_strings {
+        xml.push_str(r#"<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#);
+    }
     for idx in 1..=sheet_count {
-        xml.push_str(&format!(
-            r#"<Override PartName="/xl/worksheets/sheet{}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#,
-            idx
-        ));
+        xml.push_str(r#"<Override PartName="/xl/worksheets/sheet"#);
+        write_usize(idx, &mut xml);
+        xml.push_str(r#".xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#);
     }
     xml.push_str("</Types>");
     xml
+}
+
+#[cfg(test)]
+fn build_content_types_xml(sheet_count: usize) -> String {
+    build_content_types_xml_with_sst(sheet_count, false)
 }
 
 fn build_root_rels_xml() -> &'static str {
@@ -310,7 +545,7 @@ fn build_root_rels_xml() -> &'static str {
 }
 
 fn build_workbook_xml(sheet_names: &[String]) -> String {
-    let mut xml = String::new();
+    let mut xml = String::with_capacity(256 + sheet_names.len() * 80);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     xml.push_str(
         r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
@@ -318,36 +553,47 @@ fn build_workbook_xml(sheet_names: &[String]) -> String {
     xml.push_str("<sheets>");
     for (i, name) in sheet_names.iter().enumerate() {
         let sheet_id = i + 1;
-        xml.push_str(&format!(
-            r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#,
-            escape_xml(name),
-            sheet_id,
-            sheet_id
-        ));
+        xml.push_str(r#"<sheet name=""#);
+        write_xml_escaped(name, &mut xml);
+        xml.push_str(r#"" sheetId=""#);
+        write_usize(sheet_id, &mut xml);
+        xml.push_str(r#"" r:id="rId"#);
+        write_usize(sheet_id, &mut xml);
+        xml.push_str(r#""/>"#);
     }
     xml.push_str("</sheets>");
     xml.push_str("</workbook>");
     xml
 }
 
-fn build_workbook_rels_xml(sheet_count: usize) -> String {
-    let mut xml = String::new();
+fn build_workbook_rels_xml_with_sst(sheet_count: usize, has_shared_strings: bool) -> String {
+    let mut xml = String::with_capacity(384 + sheet_count * 140);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     xml.push_str(
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
     );
     for idx in 1..=sheet_count {
-        xml.push_str(&format!(
-            r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{}.xml"/>"#,
-            idx, idx
-        ));
+        xml.push_str(r#"<Relationship Id="rId"#);
+        write_usize(idx, &mut xml);
+        xml.push_str(r#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet"#);
+        write_usize(idx, &mut xml);
+        xml.push_str(r#".xml"/>"#);
     }
-    xml.push_str(&format!(
-        r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
-        sheet_count + 1
-    ));
+    xml.push_str(r#"<Relationship Id="rId"#);
+    write_usize(sheet_count + 1, &mut xml);
+    xml.push_str(r#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#);
+    if has_shared_strings {
+        xml.push_str(r#"<Relationship Id="rId"#);
+        write_usize(sheet_count + 2, &mut xml);
+        xml.push_str(r#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#);
+    }
     xml.push_str("</Relationships>");
     xml
+}
+
+#[cfg(test)]
+fn build_workbook_rels_xml(sheet_count: usize) -> String {
+    build_workbook_rels_xml_with_sst(sheet_count, false)
 }
 
 fn build_styles_xml() -> &'static str {
@@ -396,65 +642,228 @@ fn build_styles_xml() -> &'static str {
     )
 }
 
-fn build_design_sheet_xml(table: &DesignTable) -> String {
-    let mut sb = SheetBuilder::new();
+#[inline]
+fn point_type_slot(pt: PointType) -> usize {
+    match pt {
+        PointType::Factorial => 0,
+        PointType::Axial => 1,
+        PointType::Center => 2,
+        PointType::Vertex => 3,
+        PointType::Edge => 4,
+        PointType::Custom => 5,
+    }
+}
+
+fn build_design_sheet_xml(table: &DesignTable, sst: &mut SharedStringTable) -> String {
+    let n_factors = table.factors.len();
+    let n_responses = table.responses.len();
+    let num_cols = 6 + n_factors + n_responses;
+
+    // Pass 1: Compute column display widths directly with zero allocations.
+    let mut col_widths = vec![10usize; num_cols];
+    let update_width = |widths: &mut [usize], col: usize, display_w: usize| {
+        let w = (display_w.min(60) + 3).min(48);
+        if w > widths[col] {
+            widths[col] = w;
+        }
+    };
+
+    update_width(&mut col_widths, 0, "Std".len());
+    update_width(&mut col_widths, 1, "Run".len());
+    update_width(&mut col_widths, 2, "Block".len());
+    update_width(&mut col_widths, 3, "PointType".len());
+    for (fi, f) in table.factors.iter().enumerate() {
+        let label = if f.name.trim().is_empty() { &f.id } else { &f.name };
+        update_width(&mut col_widths, 4 + fi, label.chars().count());
+    }
+    for (ri, r) in table.responses.iter().enumerate() {
+        let label = if r.name.trim().is_empty() { &r.id } else { &r.name };
+        update_width(&mut col_widths, 4 + n_factors + ri, label.chars().count());
+    }
+    update_width(&mut col_widths, 4 + n_factors + n_responses, "Ignored".len());
+    update_width(&mut col_widths, 5 + n_factors + n_responses, "Note".len());
+
+    if !table.rows.is_empty() {
+        // Std, Run, Block are always numeric (width 12 + 3 = 15)
+        update_width(&mut col_widths, 0, 12);
+        update_width(&mut col_widths, 1, 12);
+        update_width(&mut col_widths, 2, 12);
+    }
+    let note_col = 5 + n_factors + n_responses;
+    for row in &table.rows {
+        update_width(&mut col_widths, 3, row.point_type.as_str().len());
+        for fi in 0..n_factors {
+            match row.factors.get(fi) {
+                Some(FactorValue::Numeric(_)) => update_width(&mut col_widths, 4 + fi, 12),
+                Some(FactorValue::Categoric(s)) => {
+                    update_width(&mut col_widths, 4 + fi, s.chars().count());
+                }
+                None => {}
+            }
+        }
+        for ri in 0..n_responses {
+            if let Some(Some(v)) = row.responses.get(ri) {
+                if v.is_finite() {
+                    update_width(&mut col_widths, 4 + n_factors + ri, 12);
+                } else if v.is_infinite() {
+                    update_width(&mut col_widths, 4 + n_factors + ri, 4);
+                }
+            }
+        }
+        if !row.note.is_empty() {
+            update_width(&mut col_widths, note_col, row.note.chars().count());
+        }
+    }
+
+    let col_letters: Vec<String> = (0..num_cols).map(col_index_to_letters).collect();
+    let est_cap = 512 + num_cols * 60 + (table.rows.len() + 1) * num_cols * 42;
+    let mut xml = String::with_capacity(est_cap);
+
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+    xml.push_str(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#);
+
+    xml.push_str("<cols>");
+    for (i, &w) in col_widths.iter().enumerate() {
+        let col_1 = i + 1;
+        xml.push_str(r#"<col min=""#);
+        write_usize(col_1, &mut xml);
+        xml.push_str(r#"" max=""#);
+        write_usize(col_1, &mut xml);
+        xml.push_str(r#"" width=""#);
+        write_usize(w, &mut xml);
+        xml.push_str(r#"" customWidth="1"/>"#);
+    }
+    xml.push_str("</cols><sheetData>");
 
     // Header row matching LuminaDOE CSV export convention for seamless re-import round-trip.
-    let mut header = Vec::with_capacity(6 + table.factors.len() + table.responses.len());
-    header.push(XlsxCell::text("Std", STYLE_HEADER));
-    header.push(XlsxCell::text("Run", STYLE_HEADER));
-    header.push(XlsxCell::text("Block", STYLE_HEADER));
-    header.push(XlsxCell::text("PointType", STYLE_HEADER));
-    for f in &table.factors {
-        let label = if f.name.trim().is_empty() {
-            &f.id
-        } else {
-            &f.name
-        };
-        header.push(XlsxCell::text(label, STYLE_HEADER));
+    xml.push_str(r#"<row r="1">"#);
+    for (c_idx, label) in ["Std", "Run", "Block", "PointType"].iter().enumerate() {
+        let idx = sst.intern(label);
+        write_cell_shared_str(&mut xml, &col_letters[c_idx], 1, idx, STYLE_HEADER);
     }
-    for r in &table.responses {
-        let label = if r.name.trim().is_empty() {
-            &r.id
-        } else {
-            &r.name
-        };
-        header.push(XlsxCell::text(label, STYLE_HEADER));
+    for (fi, f) in table.factors.iter().enumerate() {
+        let label = if f.name.trim().is_empty() { &f.id } else { &f.name };
+        let idx = sst.intern(label);
+        write_cell_shared_str(&mut xml, &col_letters[4 + fi], 1, idx, STYLE_HEADER);
     }
-    header.push(XlsxCell::text("Ignored", STYLE_HEADER));
-    header.push(XlsxCell::text("Note", STYLE_HEADER));
-    sb.push_row(header);
+    for (ri, r) in table.responses.iter().enumerate() {
+        let label = if r.name.trim().is_empty() { &r.id } else { &r.name };
+        let idx = sst.intern(label);
+        write_cell_shared_str(
+            &mut xml,
+            &col_letters[4 + n_factors + ri],
+            1,
+            idx,
+            STYLE_HEADER,
+        );
+    }
+    let ignored_hdr_idx = sst.intern("Ignored");
+    write_cell_shared_str(
+        &mut xml,
+        &col_letters[4 + n_factors + n_responses],
+        1,
+        ignored_hdr_idx,
+        STYLE_HEADER,
+    );
+    let note_hdr_idx = sst.intern("Note");
+    write_cell_shared_str(&mut xml, &col_letters[note_col], 1, note_hdr_idx, STYLE_HEADER);
+    xml.push_str("</row>");
 
-    for row in &table.rows {
-        let mut cells = Vec::with_capacity(6 + table.factors.len() + table.responses.len());
-        cells.push(XlsxCell::num(row.std_order as f64, STYLE_NORMAL));
-        cells.push(XlsxCell::num(row.run_order as f64, STYLE_NORMAL));
-        cells.push(XlsxCell::num(row.block as f64, STYLE_NORMAL));
-        cells.push(XlsxCell::text(row.point_type.as_str(), STYLE_NORMAL));
+    // Cache frequently repeated shared string indices to avoid HashMap lookups per row.
+    let mut pt_cache: [Option<usize>; 6] = [None; 6];
+    let mut false_idx: Option<usize> = None;
+    let mut true_idx: Option<usize> = None;
+    let ign_col = 4 + n_factors + n_responses;
 
-        for fi in 0..table.factors.len() {
+    for (r_idx, row) in table.rows.iter().enumerate() {
+        let r_num = r_idx + 2;
+        xml.push_str(r#"<row r=""#);
+        write_usize(r_num, &mut xml);
+        xml.push_str(r#"">"#);
+
+        write_cell_usize(&mut xml, &col_letters[0], r_num, row.std_order, STYLE_NORMAL);
+        write_cell_usize(&mut xml, &col_letters[1], r_num, row.run_order, STYLE_NORMAL);
+        write_cell_usize(&mut xml, &col_letters[2], r_num, row.block, STYLE_NORMAL);
+
+        let pt_slot = point_type_slot(row.point_type);
+        let pt_sst_idx = match pt_cache[pt_slot] {
+            Some(idx) => {
+                sst.record_ref();
+                idx
+            }
+            None => {
+                let idx = sst.intern(row.point_type.as_str());
+                pt_cache[pt_slot] = Some(idx);
+                idx
+            }
+        };
+        write_cell_shared_str(&mut xml, &col_letters[3], r_num, pt_sst_idx, STYLE_NORMAL);
+
+        for fi in 0..n_factors {
+            let cl = &col_letters[4 + fi];
             match row.factors.get(fi) {
-                Some(FactorValue::Numeric(v)) => cells.push(XlsxCell::num(*v, STYLE_NORMAL)),
-                Some(FactorValue::Categoric(s)) => cells.push(XlsxCell::text(s, STYLE_NORMAL)),
-                None => cells.push(XlsxCell::Empty),
+                Some(FactorValue::Numeric(v)) => {
+                    write_cell_f64(&mut xml, cl, r_num, *v, STYLE_NORMAL, sst);
+                }
+                Some(FactorValue::Categoric(s)) => {
+                    if !s.is_empty() {
+                        let idx = sst.intern(s);
+                        write_cell_shared_str(&mut xml, cl, r_num, idx, STYLE_NORMAL);
+                    }
+                }
+                None => {}
             }
         }
-        for ri in 0..table.responses.len() {
-            match row.responses.get(ri).copied().flatten() {
-                Some(v) => cells.push(XlsxCell::num(v, STYLE_NORMAL)),
-                None => cells.push(XlsxCell::Empty),
+        for ri in 0..n_responses {
+            if let Some(v) = row.responses.get(ri).copied().flatten() {
+                write_cell_f64(
+                    &mut xml,
+                    &col_letters[4 + n_factors + ri],
+                    r_num,
+                    v,
+                    STYLE_NORMAL,
+                    sst,
+                );
             }
         }
 
-        cells.push(XlsxCell::text(
-            if row.ignored { "true" } else { "false" },
-            STYLE_NORMAL,
-        ));
-        cells.push(XlsxCell::text(&row.note, STYLE_NORMAL));
-        sb.push_row(cells);
+        let ign_sst_idx = if row.ignored {
+            match true_idx {
+                Some(idx) => {
+                    sst.record_ref();
+                    idx
+                }
+                None => {
+                    let idx = sst.intern("true");
+                    true_idx = Some(idx);
+                    idx
+                }
+            }
+        } else {
+            match false_idx {
+                Some(idx) => {
+                    sst.record_ref();
+                    idx
+                }
+                None => {
+                    let idx = sst.intern("false");
+                    false_idx = Some(idx);
+                    idx
+                }
+            }
+        };
+        write_cell_shared_str(&mut xml, &col_letters[ign_col], r_num, ign_sst_idx, STYLE_NORMAL);
+
+        if !row.note.is_empty() {
+            let note_idx = sst.intern(&row.note);
+            write_cell_shared_str(&mut xml, &col_letters[note_col], r_num, note_idx, STYLE_NORMAL);
+        }
+
+        xml.push_str("</row>");
     }
 
-    sb.into_xml()
+    xml.push_str("</sheetData></worksheet>");
+    xml
 }
 
 fn ss_type_label(ss: SumOfSquaresType) -> &'static str {
@@ -501,7 +910,11 @@ fn push_anova_row(sb: &mut SheetBuilder, row: &AnovaRow, bold_source: bool) {
     ]);
 }
 
-fn build_anova_sheet_xml(table: &DesignTable, report: &AnovaReport) -> String {
+fn build_anova_sheet_xml(
+    table: &DesignTable,
+    report: &AnovaReport,
+    sst: &mut SharedStringTable,
+) -> String {
     let mut sb = SheetBuilder::new();
 
     let title = if report.response_units.trim().is_empty() {
@@ -673,7 +1086,7 @@ fn build_anova_sheet_xml(table: &DesignTable, report: &AnovaReport) -> String {
         }
     }
 
-    sb.into_xml()
+    sb.into_xml(sst)
 }
 
 /// Export a [`DesignTable`] and zero or more [`AnovaReport`]s to a valid multi-sheet `.xlsx`
@@ -684,9 +1097,10 @@ pub fn export_design_to_xlsx(
 ) -> DoeResult<Vec<u8>> {
     let mut sheet_names: Vec<String> = Vec::with_capacity(1 + reports.len());
     let mut sheet_xmls: Vec<String> = Vec::with_capacity(1 + reports.len());
+    let mut sst = SharedStringTable::new();
 
     sheet_names.push(sanitize_sheet_name("Design", &sheet_names));
-    sheet_xmls.push(build_design_sheet_xml(table));
+    sheet_xmls.push(build_design_sheet_xml(table, &mut sst));
 
     for (idx, report) in reports.iter().enumerate() {
         let raw_name = if report.response_name.trim().is_empty() {
@@ -696,18 +1110,25 @@ pub fn export_design_to_xlsx(
         };
         let unique = sanitize_sheet_name(&raw_name, &sheet_names);
         sheet_names.push(unique);
-        sheet_xmls.push(build_anova_sheet_xml(table, report));
+        sheet_xmls.push(build_anova_sheet_xml(table, report, &mut sst));
     }
 
+    let has_sst = !sst.is_empty();
     let mut zw = ZipWriter::new();
-    zw.add_text_file("[Content_Types].xml", &build_content_types_xml(sheet_xmls.len()));
+    zw.add_text_file(
+        "[Content_Types].xml",
+        &build_content_types_xml_with_sst(sheet_xmls.len(), has_sst),
+    );
     zw.add_text_file("_rels/.rels", build_root_rels_xml());
     zw.add_text_file("xl/workbook.xml", &build_workbook_xml(&sheet_names));
     zw.add_text_file(
         "xl/_rels/workbook.xml.rels",
-        &build_workbook_rels_xml(sheet_xmls.len()),
+        &build_workbook_rels_xml_with_sst(sheet_xmls.len(), has_sst),
     );
     zw.add_text_file("xl/styles.xml", build_styles_xml());
+    if has_sst {
+        zw.add_text_file("xl/sharedStrings.xml", &sst.to_xml());
+    }
 
     for (i, xml) in sheet_xmls.iter().enumerate() {
         zw.add_text_file(&format!("xl/worksheets/sheet{}.xml", i + 1), xml);
@@ -1009,19 +1430,23 @@ pub fn import_design_from_xlsx(
         };
 
     if use_exported_metadata {
-        let proj_headers = preview.headers[data_start..data_end].to_vec();
+        let proj_headers = &preview.headers[data_start..data_end];
         let proj_resp_cols: Vec<usize> = match response_cols {
             Some(cols) => cols.iter().map(|&c| c - data_start).collect(),
             None => vec![proj_headers.len() - 1],
         };
 
-        let mut csv_buf = String::new();
-        push_escaped_csv_row(&mut csv_buf, &proj_headers);
+        let mut csv_buf = String::with_capacity((preview.rows.len() + 1) * (data_end - data_start) * 16);
+        push_escaped_csv_row(&mut csv_buf, proj_headers);
         for row in &preview.rows {
-            let slice: Vec<String> = (data_start..data_end)
-                .map(|c| row.get(c).cloned().unwrap_or_default())
-                .collect();
-            push_escaped_csv_row(&mut csv_buf, &slice);
+            if row.len() >= data_end {
+                push_escaped_csv_row(&mut csv_buf, &row[data_start..data_end]);
+            } else {
+                let slice: Vec<String> = (data_start..data_end)
+                    .map(|c| row.get(c).cloned().unwrap_or_default())
+                    .collect();
+                push_escaped_csv_row(&mut csv_buf, &slice);
+            }
         }
 
         let mut table = design_table_from_delimited_with_sep(&csv_buf, ',', name, &proj_resp_cols)?;
@@ -1067,7 +1492,7 @@ pub fn import_design_from_xlsx(
         }
     };
 
-    let mut csv_buf = String::new();
+    let mut csv_buf = String::with_capacity((preview.rows.len() + 1) * num_cols * 16);
     push_escaped_csv_row(&mut csv_buf, &preview.headers);
     for row in &preview.rows {
         push_escaped_csv_row(&mut csv_buf, row);
@@ -1321,5 +1746,74 @@ mod tests {
         assert_eq!(table.factors[1].name, "Solvent");
         assert_eq!(table.rows[0].responses, vec![Some(98.4)]);
         assert_eq!(table.rows[1].responses, vec![None]);
+    }
+
+    #[test]
+    fn xlsx_500_row_export_and_shared_strings_roundtrip() {
+        let factors = vec![
+            FactorDef::numeric("A", "Temp", "C", 60.0, 100.0),
+            FactorDef::numeric("B", "Time", "min", 10.0, 30.0),
+            FactorDef::categoric("C", "Mode", "", vec!["Low".into(), "High".into()]),
+        ];
+        let responses = vec![ResponseDef::new("R1", "Yield", "%")];
+        let rows: Vec<RunRow> = (0..500)
+            .map(|i| RunRow {
+                std_order: i + 1,
+                run_order: 500 - i,
+                block: (i % 2) + 1,
+                point_type: if i % 25 == 0 {
+                    PointType::Center
+                } else {
+                    PointType::Custom
+                },
+                factors: vec![
+                    FactorValue::Numeric(60.0 + (i % 41) as f64),
+                    FactorValue::Numeric(10.0 + ((i * 7) % 21) as f64),
+                    FactorValue::Categoric(if i % 2 == 0 { "Low" } else { "High" }.into()),
+                ],
+                responses: vec![Some(75.25 + (i as f64) * 0.03125)],
+                ignored: i == 499,
+                note: if i == 10 {
+                    "note <a & b> \"q\"\x01\u{FFFE}ok".to_string()
+                } else {
+                    String::new()
+                },
+            })
+            .collect();
+        let table = DesignTable {
+            name: "500-Row XLSX".into(),
+            kind: DesignKind::HistoricalData,
+            factors,
+            responses,
+            rows,
+            notes: String::new(),
+        };
+
+        let bytes = export_design_to_xlsx(&table, &[]).unwrap();
+        let zr = ZipReader::from_bytes(&bytes).unwrap();
+        assert!(zr.contains("xl/sharedStrings.xml"));
+        for part in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+            "xl/styles.xml",
+            "xl/sharedStrings.xml",
+            "xl/worksheets/sheet1.xml",
+        ] {
+            let xml = zr.read_file_string(part).unwrap();
+            assert!(parse_xml(&xml).is_ok(), "Invalid XML in {part}");
+        }
+
+        let reimported = import_design_from_xlsx(&bytes, "Re500", None).unwrap();
+        assert_eq!(reimported.rows.len(), 500);
+        assert_eq!(reimported.factors.len(), 3);
+        assert_eq!(reimported.responses.len(), 1);
+        assert_eq!(reimported.rows[10].note, "note <a & b> \"q\"ok");
+        assert!(reimported.rows[11].note.is_empty());
+        assert!(reimported.rows[499].ignored);
+        assert!(!reimported.rows[0].ignored);
+        assert_eq!(reimported.rows[0].run_order, 500);
+        assert_eq!(reimported.rows[25].point_type, PointType::Center);
     }
 }

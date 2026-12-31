@@ -190,27 +190,58 @@ pub fn compute_diagnostics(
         dfbetas_limit,
     };
 
-    // Precompute (X^T X)^+ X^T (p x n) and sqrt(((X^T X)^+)_{jj}) for exact DFBETAS
-    let xt = enc.x.transpose();
-    let pinv_xt = ols.xtx_pinv.mul(&xt)?;
-    let sqrt_c_diag: Vec<f64> = (0..p)
-        .map(|j| {
-            let c_jj = ols.xtx_pinv.get(j, j);
-            if c_jj > 1e-24 {
-                c_jj.sqrt()
-            } else {
-                f64::NAN
-            }
-        })
-        .collect();
-
     let y_scale = y_trans
         .iter()
         .map(|v| v.abs())
         .fold(1.0_f64, f64::max);
     let zero_sigma_tol = 1e-12 * y_scale;
 
+    // Precompute diagonal validity and scaled ((X^T X)^+)^T (p x p) for cache-friendly row DFBETAS.
+    // Because c_scaled[k * p + j] = ((X^T X)^+)_{j, k} / sqrt(((X^T X)^+)_{j, j}), each row i's
+    // DFBETAS vector is computed directly via contiguous row-major AXPY without transposing X or
+    // materializing a (p x n) pinv_xt matrix.
+    let mut inv_sqrt_c_diag = Vec::with_capacity(p);
+    let mut diag_valid = Vec::with_capacity(p);
+    let mut any_invalid_diag = false;
+    for j in 0..p {
+        let c_jj = ols.xtx_pinv.data[j * p + j];
+        if c_jj > 1e-24 {
+            inv_sqrt_c_diag.push(1.0 / c_jj.sqrt());
+            diag_valid.push(true);
+        } else {
+            inv_sqrt_c_diag.push(f64::NAN);
+            diag_valid.push(false);
+            any_invalid_diag = true;
+        }
+    }
+
+    let need_c_scaled = df_res > 1 && sigma.is_finite() && sigma > zero_sigma_tol && p > 0;
+    let c_scaled: Vec<f64> = if need_c_scaled {
+        let mut buf = vec![0.0_f64; p * p];
+        let c_data = &ols.xtx_pinv.data;
+        for j in 0..p {
+            let inv_sc = inv_sqrt_c_diag[j];
+            if !inv_sc.is_finite() {
+                continue;
+            }
+            let c_row_j = &c_data[j * p..(j + 1) * p];
+            for k in 0..p {
+                buf[k * p + j] = c_row_j[k] * inv_sc;
+            }
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+
+    let normal_plot_uses_external = df_res > 1;
+    let df_f = df_res as f64;
+    let df_ext_numer = if df_res > 1 { (df_res - 1) as f64 } else { f64::NAN };
+    let zero_e_tol = zero_sigma_tol * df_f.sqrt().max(1.0);
+    let inv_rf = if rank > 0 { 1.0 / rf } else { f64::NAN };
+
     let mut rows = Vec::with_capacity(n);
+    let mut normal_plot = Vec::with_capacity(n);
     for (i, &ridx) in enc.active_row_indices.iter().enumerate() {
         let run = &table.rows[ridx];
         let actual_raw = raw_y[i];
@@ -241,13 +272,13 @@ pub fn compute_diagnostics(
             )
         } else if sigma <= zero_sigma_tol {
             // Exact noiseless fit: residuals are machine-epsilon roundoff, so influence metrics are 0
-            if e_i.abs() <= zero_sigma_tol * (df_res as f64).sqrt().max(1.0) {
+            if e_i.abs() <= zero_e_tol {
                 let ext = if df_res > 1 { 0.0 } else { f64::NAN };
-                let dfb = sqrt_c_diag
+                let dfb = diag_valid
                     .iter()
-                    .map(|&sc| if sc.is_finite() { 0.0 } else { f64::NAN })
+                    .map(|&valid| if valid { 0.0 } else { f64::NAN })
                     .collect();
-                (0.0, ext, 0.0, if df_res > 1 { 0.0 } else { f64::NAN }, dfb)
+                (0.0, ext, 0.0, ext, dfb)
             } else {
                 (
                     f64::NAN,
@@ -263,18 +294,17 @@ pub fn compute_diagnostics(
             let h_ratio = (h_ii / one_minus_h).max(0.0);
 
             let cooks_val = if rank > 0 {
-                (r_val * r_val / rf) * h_ratio
+                (r_val * r_val * inv_rf) * h_ratio
             } else {
                 f64::NAN
             };
 
             let (t_val, sigma_minus_i) = if df_res > 1 {
-                let df_f = df_res as f64;
-                let numer = df_f - 1.0;
                 let denom = df_f - r_val * r_val;
                 if denom > 1e-12 {
-                    let t = r_val * (numer / denom).sqrt();
-                    let s_i = sigma * (denom / numer).sqrt();
+                    let ratio = (denom / df_ext_numer).sqrt();
+                    let t = r_val / ratio;
+                    let s_i = sigma * ratio;
                     (t, s_i)
                 } else {
                     (f64::NAN, 0.0)
@@ -289,17 +319,31 @@ pub fn compute_diagnostics(
                 f64::NAN
             };
 
-            let mut dfb = Vec::with_capacity(p);
-            for j in 0..p {
-                let sc = sqrt_c_diag[j];
-                if !sc.is_finite() || !sigma_minus_i.is_finite() || sigma_minus_i <= ZERO_SIGMA_TOL
-                {
-                    dfb.push(f64::NAN);
-                } else {
-                    let c_ji = pinv_xt.get(j, i);
-                    dfb.push((c_ji * e_i) / (sigma_minus_i * one_minus_h * sc));
+            let dfb = if !sigma_minus_i.is_finite() || sigma_minus_i <= ZERO_SIGMA_TOL {
+                vec![f64::NAN; p]
+            } else {
+                let mut dfb = vec![0.0_f64; p];
+                let row_scale = e_i / (sigma_minus_i * one_minus_h);
+                let x_row = &enc.x.data[i * p..(i + 1) * p];
+                for (k, &x_ik) in x_row.iter().enumerate() {
+                    if x_ik == 0.0 {
+                        continue;
+                    }
+                    let s = x_ik * row_scale;
+                    let c_row = &c_scaled[k * p..(k + 1) * p];
+                    for (dst, &cv) in dfb.iter_mut().zip(c_row.iter()) {
+                        *dst += s * cv;
+                    }
                 }
-            }
+                if any_invalid_diag {
+                    for (dst, &valid) in dfb.iter_mut().zip(diag_valid.iter()) {
+                        if !valid {
+                            *dst = f64::NAN;
+                        }
+                    }
+                }
+                dfb
+            };
 
             (r_val, t_val, cooks_val, dffits_val, dfb)
         };
@@ -311,6 +355,17 @@ pub fn compute_diagnostics(
         let is_high_leverage = h_ii > leverage_limit;
         let is_influential_cook = cooks_d.is_finite() && cooks_d > cooks_limit;
         let is_influential_dffits = dffits.is_finite() && dffits.abs() > dffits_limit;
+
+        let plot_val = if normal_plot_uses_external { t_i } else { r_i };
+        if plot_val.is_finite() {
+            normal_plot.push(NormalPlotPoint {
+                std_order: run.std_order,
+                run_order: run.run_order,
+                residual: plot_val,
+                normal_percent: 0.0,
+                normal_quantile: 0.0,
+            });
+        }
 
         rows.push(DiagnosticRow {
             std_order: run.std_order,
@@ -335,44 +390,35 @@ pub fn compute_diagnostics(
         });
     }
 
-    // Normal Probability Plot: sort active runs by externally studentized residual (or internally if df_res <= 1)
-    let normal_plot_uses_external = df_res > 1;
-    let mut plot_items: Vec<(usize, usize, f64)> = rows
-        .iter()
-        .filter_map(|row| {
-            let val = if normal_plot_uses_external {
-                row.externally_studentized
-            } else {
-                row.internally_studentized
-            };
-            if val.is_finite() {
-                Some((row.std_order, row.run_order, val))
-            } else {
-                None
-            }
-        })
-        .collect();
+    // Normal Probability Plot: sort in-place and fill symmetric quantiles using half norm_inv calls
+    normal_plot.sort_by(|a, b| {
+        a.residual
+            .total_cmp(&b.residual)
+            .then_with(|| a.std_order.cmp(&b.std_order))
+    });
 
-    plot_items.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let m = normal_plot.len();
+    if m > 0 {
+        let inv_m = 1.0 / (m as f64);
+        let half = m / 2;
+        for idx in 0..half {
+            let p_lo = ((idx as f64) + 0.5) * inv_m;
+            let q_lo = norm_inv(p_lo);
+            normal_plot[idx].normal_percent = 100.0 * p_lo;
+            normal_plot[idx].normal_quantile = q_lo;
 
-    let m = plot_items.len();
-    let normal_plot: Vec<NormalPlotPoint> = plot_items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (std_order, run_order, residual))| {
-            let k = (idx + 1) as f64;
-            let p_k = (k - 0.5) / m as f64;
-            NormalPlotPoint {
-                std_order,
-                run_order,
-                residual,
-                normal_percent: 100.0 * p_k,
-                normal_quantile: norm_inv(p_k),
-            }
-        })
-        .collect();
+            let hi = m - 1 - idx;
+            let p_hi = ((hi as f64) + 0.5) * inv_m;
+            normal_plot[hi].normal_percent = 100.0 * p_hi;
+            normal_plot[hi].normal_quantile = -q_lo;
+        }
+        if m % 2 == 1 {
+            normal_plot[half].normal_percent = 50.0;
+            normal_plot[half].normal_quantile = 0.0;
+        }
+    }
 
-    let column_labels: Vec<String> = enc.columns.iter().map(|c| c.label.clone()).collect();
+    let column_labels: Vec<String> = enc.columns.into_iter().map(|c| c.label).collect();
 
     Ok(DiagnosticsReport {
         n,
@@ -658,5 +704,110 @@ mod tests {
         let rep_lev = compute_diagnostics(&lev_table, &AnalysisConfig::new(0, lin_ccd)).unwrap();
         assert!(rep_lev.rows[0].is_high_leverage);
         assert!(rep_lev.rows[0].leverage > rep_lev.thresholds.leverage_limit);
+    }
+
+    #[test]
+    fn test_diagnostics_500_row_historical_dfbetas_and_normal_plot_parity() {
+        let factors = vec![
+            FactorDef::numeric("A", "Temp", "C", 100.0, 200.0),
+            FactorDef::numeric("B", "Pressure", "bar", 1.0, 10.0),
+            FactorDef::numeric("C", "Time", "min", 10.0, 60.0),
+            FactorDef::numeric("D", "Catalyst", "%", 0.5, 5.0),
+            FactorDef::numeric("E", "Stirring", "rpm", 200.0, 800.0),
+        ];
+        let responses = vec![ResponseDef::new("R1", "Yield", "%")];
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next_u = || -> f64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let mut rows = Vec::with_capacity(500);
+        for i in 0..500 {
+            let ca = next_u() * 2.0 - 1.0;
+            let cb = next_u() * 2.0 - 1.0;
+            let cc = next_u() * 2.0 - 1.0;
+            let cd = next_u() * 2.0 - 1.0;
+            let ce = next_u() * 2.0 - 1.0;
+            let y = 78.0 + 4.5 * ca - 2.2 * cb + 1.8 * cc + 3.1 * cd - 0.9 * ce + 1.4 * ca * cb
+                - 2.6 * ca * ca
+                + (next_u() - 0.5) * 1.4;
+            rows.push(RunRow {
+                std_order: i + 1,
+                run_order: ((i * 29) % 500) + 1,
+                block: (i % 2) + 1,
+                point_type: PointType::Custom,
+                factors: vec![
+                    FactorValue::Numeric(factors[0].decode_numeric(ca).unwrap()),
+                    FactorValue::Numeric(factors[1].decode_numeric(cb).unwrap()),
+                    FactorValue::Numeric(factors[2].decode_numeric(cc).unwrap()),
+                    FactorValue::Numeric(factors[3].decode_numeric(cd).unwrap()),
+                    FactorValue::Numeric(factors[4].decode_numeric(ce).unwrap()),
+                ],
+                responses: vec![Some(y)],
+                ignored: i == 499,
+                note: String::new(),
+            });
+        }
+        let table = DesignTable {
+            name: "500-Row Parity".into(),
+            kind: DesignKind::HistoricalData,
+            factors,
+            responses,
+            rows,
+            notes: String::new(),
+        };
+        let terms = generate_terms_for_order(&table.factors, ModelOrder::Quadratic);
+        assert_eq!(terms.len(), 20);
+        let cfg = AnalysisConfig::new(0, terms);
+        let rep = compute_diagnostics(&table, &cfg).unwrap();
+        assert_eq!(rep.n, 499);
+        assert!(rep.box_cox.is_some());
+
+        // Cross-check every DFBETAS entry against dense (X^T X)^+ * X^T
+        let enc = build_design_matrix(&table, &cfg.terms, Some(0), true, false).unwrap();
+        let raw_y: Vec<f64> = enc
+            .active_row_indices
+            .iter()
+            .map(|&idx| table.rows[idx].responses[0].unwrap())
+            .collect();
+        let ols = fit_ols(&enc.x, &raw_y).unwrap();
+        let pinv_xt = ols.xtx_pinv.mul(&enc.x.transpose()).unwrap();
+        let p = enc.x.cols;
+        let sigma = ols.ms_res.sqrt();
+        for i in 0..rep.n {
+            let h = ols.leverage[i];
+            let one_m_h = 1.0 - h;
+            let e = ols.residuals[i];
+            let r = e / (sigma * one_m_h.sqrt());
+            let df_f = ols.df_res as f64;
+            let s_i = sigma * ((df_f - r * r) / (df_f - 1.0)).sqrt();
+            for j in 0..p {
+                let expected = (pinv_xt.get(j, i) * e)
+                    / (s_i * one_m_h * ols.xtx_pinv.get(j, j).sqrt());
+                let got = rep.rows[i].dfbetas[j];
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "DFBETAS mismatch at ({i}, {j}): got={got} expected={expected}"
+                );
+            }
+        }
+
+        // Verify normal plot symmetry & monotonicity
+        let m = rep.normal_plot.len();
+        assert_eq!(m, 499);
+        assert_eq!(rep.normal_plot[m / 2].normal_quantile, 0.0);
+        assert_eq!(rep.normal_plot[m / 2].normal_percent, 50.0);
+        for i in 0..(m / 2) {
+            assert!(
+                (rep.normal_plot[i].normal_quantile + rep.normal_plot[m - 1 - i].normal_quantile)
+                    .abs()
+                    < 1e-15
+            );
+        }
+        for w in rep.normal_plot.windows(2) {
+            assert!(w[0].residual <= w[1].residual);
+        }
     }
 }

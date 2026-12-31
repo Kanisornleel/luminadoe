@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn health_mode_is_overridden_to_tauri() {
-        let bridge_resp = r#"{"ok":true,"data":{"engine":"LuminaDOE doe_core","version":"0.1.2","mode":"bridge"}}"#;
+        let bridge_resp = r#"{"ok":true,"data":{"engine":"LuminaDOE doe_core","version":"0.1.3","mode":"bridge"}}"#;
         let tauri_resp = override_health_mode_tauri(bridge_resp);
         let parsed = parse_json(&tauri_resp).expect("valid JSON");
         assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));

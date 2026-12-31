@@ -32,13 +32,43 @@ import {
 } from './glass/optical.js';
 import { t, getLang, setLang as applyI18nLang, formatNum } from './i18n.js';
 
-import { renderWizard } from './views/wizard.js';
-import { renderSummary, renderSheet, renderNotes } from './views/sheet.js';
 import { renderFactorsTool } from './views/factorsTool.js';
-import { renderEvaluation } from './views/evaluation.js';
 import { renderAnalysis } from './views/analysis.js';
-import { renderNumericalOpt, renderGraphicalOpt } from './views/optimization.js';
-import { renderPointPrediction, renderConfirmation } from './views/postanalysis.js';
+
+const VIEW_MODULE_MAP = {
+  wizard: { path: './views/wizard.js', exportName: 'renderWizard' },
+  summary: { path: './views/sheet.js', exportName: 'renderSummary' },
+  sheet: { path: './views/sheet.js', exportName: 'renderSheet' },
+  notes: { path: './views/sheet.js', exportName: 'renderNotes' },
+  evaluation: { path: './views/evaluation.js', exportName: 'renderEvaluation' },
+  numerical: { path: './views/optimization.js', exportName: 'renderNumericalOpt' },
+  graphical: { path: './views/optimization.js', exportName: 'renderGraphicalOpt' },
+  pointPrediction: { path: './views/postanalysis.js', exportName: 'renderPointPrediction' },
+  confirmation: { path: './views/postanalysis.js', exportName: 'renderConfirmation' },
+};
+
+const loadedViewModules = new Map();
+const pendingViewModules = new Map();
+
+function loadViewModule(path) {
+  if (loadedViewModules.has(path)) {
+    return Promise.resolve(loadedViewModules.get(path));
+  }
+  if (!pendingViewModules.has(path)) {
+    const p = import(path)
+      .then((mod) => {
+        loadedViewModules.set(path, mod);
+        pendingViewModules.delete(path);
+        return mod;
+      })
+      .catch((err) => {
+        pendingViewModules.delete(path);
+        throw err;
+      });
+    pendingViewModules.set(path, p);
+  }
+  return pendingViewModules.get(path);
+}
 
 /* ==========================================================================
    Utilities & Factor/Term Defaults
@@ -535,23 +565,33 @@ async function setDesign(table, optionalAnalyses = null) {
   renderDock();
   renderStatusBar();
 
-  // If caller did not provide explicit analyses, verify terms with Rust backend
-  if (optList.length === 0 && (table.factors || []).length > 0 && responses.length > 0) {
-    try {
-      const t0 = performance.now();
-      const gen = await api.generateTerms(table.factors, defaultOrder);
-      recordLatency(performance.now() - t0);
-      if (state.designVersion !== myVersion) return;
+  // Local `generateLocalTerms` matches Rust `coding::generate_terms_for_order` identically
+  // for Mean / Linear / 2FI / Quadratic. Only round-trip to Rust for Cubic or HistoricalData
+  // (where `fitSummary` refines the suggested model order per response).
+  const needsBackendTerms =
+    optList.length === 0 &&
+    (table.factors || []).length > 0 &&
+    responses.length > 0 &&
+    (defaultOrder === 'Cubic' || table.kind === 'HistoricalData');
 
-      const rustTerms = Array.isArray(gen?.terms) ? gen.terms : syncTerms;
-      state.analyses = responses.map((_, rIdx) =>
-        normalizeAnalysisConfig(
-          { ...state.analyses[rIdx], terms: rustTerms },
-          rIdx,
-          rustTerms,
-          table
-        )
-      );
+  if (needsBackendTerms) {
+    try {
+      if (defaultOrder === 'Cubic') {
+        const t0 = performance.now();
+        const gen = await api.generateTerms(table.factors, defaultOrder);
+        recordLatency(performance.now() - t0);
+        if (state.designVersion !== myVersion) return;
+
+        const rustTerms = Array.isArray(gen?.terms) ? gen.terms : syncTerms;
+        state.analyses = responses.map((_, rIdx) =>
+          normalizeAnalysisConfig(
+            { ...state.analyses[rIdx], terms: rustTerms },
+            rIdx,
+            rustTerms,
+            table
+          )
+        );
+      }
 
       // For HistoricalData with measurements, optionally refine each response via api.fitSummary
       if (table.kind === 'HistoricalData') {
@@ -572,19 +612,29 @@ async function setDesign(table, optionalAnalyses = null) {
           if (item.status !== 'fulfilled') continue;
           const sug = normalizeOrderName(item.value?.suggested_order);
           if (sug && sug !== defaultOrder) {
-            try {
-              const g2 = await api.generateTerms(table.factors, sug);
-              if (state.designVersion !== myVersion) return;
-              if (Array.isArray(g2?.terms)) {
-                state.analyses[rIdx] = normalizeAnalysisConfig(
-                  { ...state.analyses[rIdx], terms: g2.terms },
-                  rIdx,
-                  g2.terms,
-                  table
-                );
+            if (sug !== 'Cubic') {
+              const refinedTerms = generateLocalTerms(table.factors || [], sug);
+              state.analyses[rIdx] = normalizeAnalysisConfig(
+                { ...state.analyses[rIdx], terms: refinedTerms },
+                rIdx,
+                refinedTerms,
+                table
+              );
+            } else {
+              try {
+                const g2 = await api.generateTerms(table.factors, sug);
+                if (state.designVersion !== myVersion) return;
+                if (Array.isArray(g2?.terms)) {
+                  state.analyses[rIdx] = normalizeAnalysisConfig(
+                    { ...state.analyses[rIdx], terms: g2.terms },
+                    rIdx,
+                    g2.terms,
+                    table
+                  );
+                }
+              } catch {
+                // keep default terms
               }
-            } catch {
-              // keep default terms
             }
           }
         }
@@ -693,7 +743,10 @@ function setAxisRoles(roles) {
   window.dispatchEvent(new CustomEvent('luminadoe:axes-change', { detail: { axes } }));
 }
 
+let stageRenderSeq = 0;
+
 function teardownStageView() {
+  stageRenderSeq += 1;
   if (typeof currentStageCleanup === 'function') {
     try {
       currentStageCleanup();
@@ -777,69 +830,68 @@ function navigate(nodeId, opts = {}) {
   renderStatusBar();
 }
 
+function renderStageError(nodeName, err) {
+  console.error('[main] failed to render view:', nodeName, err);
+  if (!dom.stageBody) return;
+  dom.stageBody.innerHTML = `
+    <div class="stage-content">
+      <div class="alert-critical">
+        <span class="alert-icon">✖</span>
+        <div class="alert-content">
+          <div class="alert-title">View Render Error (${escapeHtml(nodeName)})</div>
+          <div class="alert-body">${escapeHtml(err?.message || String(err))}</div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderActiveStage() {
   if (!dom.stageBody) return;
   teardownStageView();
+  const mySeq = stageRenderSeq;
+  const activeNode = state.activeNode;
   dom.stageBody.innerHTML = '';
   dom.stageBody.scrollTop = 0;
 
   const ctx = createStageCtx();
-  let cleanup = null;
 
-  try {
-    switch (state.activeNode) {
-      case 'wizard':
-        cleanup = renderWizard(dom.stageBody, ctx);
-        break;
-      case 'summary':
-        cleanup = renderSummary(dom.stageBody, ctx);
-        break;
-      case 'sheet':
-        cleanup = renderSheet(dom.stageBody, ctx);
-        break;
-      case 'notes':
-        cleanup = renderNotes(dom.stageBody, ctx);
-        break;
-      case 'evaluation':
-        cleanup = renderEvaluation(dom.stageBody, ctx);
-        break;
-      case 'analysis':
-        cleanup = renderAnalysis(dom.stageBody, ctx);
-        break;
-      case 'numerical':
-        cleanup = renderNumericalOpt(dom.stageBody, ctx);
-        break;
-      case 'graphical':
-        cleanup = renderGraphicalOpt(dom.stageBody, ctx);
-        break;
-      case 'pointPrediction':
-        cleanup = renderPointPrediction(dom.stageBody, ctx);
-        break;
-      case 'confirmation':
-        cleanup = renderConfirmation(dom.stageBody, ctx);
-        break;
-      default:
-        cleanup = renderSheet(dom.stageBody, ctx);
-        break;
+  const mountWithFn = (renderFn) => {
+    try {
+      const cleanup = renderFn(dom.stageBody, ctx);
+      if (typeof cleanup === 'function') {
+        currentStageCleanup = cleanup;
+      }
+    } catch (err) {
+      renderStageError(activeNode, err);
     }
-  } catch (err) {
-    console.error('[main] failed to render view:', state.activeNode, err);
-    dom.stageBody.innerHTML = `
-      <div class="stage-content">
-        <div class="alert-critical">
-          <span class="alert-icon">✖</span>
-          <div class="alert-content">
-            <div class="alert-title">View Render Error (${escapeHtml(state.activeNode)})</div>
-            <div class="alert-body">${escapeHtml(err?.message || String(err))}</div>
-          </div>
-        </div>
-      </div>
-    `;
+  };
+
+  if (activeNode === 'analysis') {
+    mountWithFn(renderAnalysis);
+    return;
   }
 
-  if (typeof cleanup === 'function') {
-    currentStageCleanup = cleanup;
+  const entry = VIEW_MODULE_MAP[activeNode] || VIEW_MODULE_MAP.sheet;
+  const cachedMod = loadedViewModules.get(entry.path);
+  if (cachedMod && typeof cachedMod[entry.exportName] === 'function') {
+    mountWithFn(cachedMod[entry.exportName]);
+    return;
   }
+
+  loadViewModule(entry.path)
+    .then((mod) => {
+      if (mySeq !== stageRenderSeq || !dom.stageBody) return;
+      const fn = mod?.[entry.exportName];
+      if (typeof fn !== 'function') {
+        throw new Error(`Missing view export "${entry.exportName}" in ${entry.path}`);
+      }
+      mountWithFn(fn);
+    })
+    .catch((err) => {
+      if (mySeq !== stageRenderSeq || !dom.stageBody) return;
+      renderStageError(activeNode, err);
+    });
 }
 
 function renderDock() {
@@ -1272,7 +1324,7 @@ function renderHealthPill() {
     <span class="status-dot online"></span>
     <span class="health-pill-label">Rust doe_core · ${modeLbl}</span>
   `;
-  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.2'} (${modeLbl})`;
+  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.3'} (${modeLbl})`;
 }
 
 function renderRibbonLabels() {
@@ -1689,9 +1741,26 @@ function mountShell() {
 
   const toggleTheme = () => {
     const next = state.theme === 'dark' ? 'light' : 'dark';
+    state.theme = next;
     state.theme = applyOpticalTheme(next);
     renderRibbonLabels();
     renderStatusBar();
+
+    // Preserve live 3D surfaces in-place when `luminadoe:theme-change` already repainted them
+    // (avoids tearing down WebGL2 contexts or resetting the user's 3D camera angle).
+    const live3dRoot = dom.stageBody?.querySelector(
+      '[data-backend="webgl2"], [data-backend="canvas2d"]'
+    );
+    const has2DSvgCharts = Boolean(
+      dom.stageBody?.querySelector('svg.doe-chart, .chart-svg-host svg')
+    );
+    const live3dUpdatedInPlace = Boolean(
+      live3dRoot && live3dRoot.dataset.theme === state.theme
+    );
+
+    if (live3dUpdatedInPlace && (!has2DSvgCharts || state.activeNode === 'evaluation')) {
+      return;
+    }
     renderActiveStage(); // re-renders charts with calibrated light/dark palettes
   };
 
@@ -1773,7 +1842,7 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.2)</div>
+            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.3)</div>
             <div class="alert-body">คำนวณ Type III ANOVA, Box-Cox, Auto Reduction + Hierarchy, Tukey HSD, WebGL2 3D Surface และ Multi-Response Desirability เทียบเท่ามาตรฐาน Design-Expert โดยข้อมูลไม่ถูกส่งออกนอกเครื่อง</div>
           </div>
         </div>
@@ -1803,7 +1872,7 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.2)</div>
+            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.3)</div>
             <div class="alert-body">Design-Expert-parity Type III ANOVA, Box-Cox transforms, hierarchical auto model reduction, Tukey HSD post-hoc, WebGL2 3D response surfaces, and Derringer-Suich multi-response optimization.</div>
           </div>
         </div>
@@ -1905,6 +1974,40 @@ function installGlobalFileDropZone() {
    ========================================================================== */
 
 async function bootstrap() {
+  // 0. Kick off Rust engine boot requests immediately so network I/O overlaps with
+  //    optical glass initialization and (for fresh boot) pre-populates ANOVA cache
+  //    before the first frame paints.
+  const draft = readAutosaveDraft();
+  const shouldPrefetchDefaultSample = !draft && !isTauri();
+  const bootFetchT0 = performance.now();
+  const bootFetchPromise = Promise.all([
+    api.health().then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error })
+    ),
+    api.listSamples().catch(() => []),
+    takeLaunchFile().catch(() => null),
+    shouldPrefetchDefaultSample
+      ? api.loadSample('montgomery_ccd_chemical').then(
+          async (table) => {
+            let precomputedAnova = null;
+            if ((table?.responses || []).length > 0 && (table?.factors || []).length > 0) {
+              const defaultOrder = detectSuggestedDefaultOrder(table);
+              const syncTerms = generateLocalTerms(table.factors, defaultOrder);
+              const cfg = normalizeAnalysisConfig(null, 0, syncTerms, table);
+              try {
+                precomputedAnova = await api.analyzeAnova({ table, config: cfg });
+              } catch {
+                precomputedAnova = null;
+              }
+            }
+            return { ok: true, table, precomputedAnova };
+          },
+          (error) => ({ ok: false, error })
+        )
+      : Promise.resolve(null),
+  ]);
+
   // 1. Initialize Real-Optical Liquid Glass (Snell bevel filters + Fresnel specular tracker)
   initOpticalGlass();
   state.theme = getTheme();
@@ -1912,37 +2015,41 @@ async function bootstrap() {
   state.lang = getLang();
   document.documentElement.lang = state.lang;
 
-  // 2. Mount Desktop Shell immediately
-  mountShell();
-  renderRibbonLabels();
-  renderHealthPill();
-  renderNavTree();
-  renderStatusBar();
-
-  // Show loading indicator on initial stage
-  dom.stageBody.innerHTML = `
-    <div class="stage-content">
-      <div class="glass-card empty-state" style="min-height:320px;">
-        <span class="loading-spinner" style="width:28px;height:28px;border-width:3px;"></span>
-        <h3 class="empty-state-title">LuminaDOE</h3>
-        <p class="text-muted">Connecting to Rust <code>doe_core</code> statistical engine…</p>
-      </div>
-    </div>
-  `;
-
-  // 3. Check Rust engine health & fetch built-in benchmark samples
-  try {
-    const t0 = performance.now();
-    const [healthRes, samplesRes] = await Promise.all([
-      api.health(),
-      api.listSamples().catch(() => []),
-    ]);
-    recordLatency(performance.now() - t0);
-    state.health = healthRes;
-    state.samples = Array.isArray(samplesRes) ? samplesRes : [];
+  // 2. Mount Desktop Shell (defer showing intermediate loading spinner for 80ms so fast
+  //    local Rust boots render the final ANOVA table in the very first composite paint)
+  let shellMounted = false;
+  const ensureShellMounted = () => {
+    if (shellMounted) return;
+    shellMounted = true;
+    mountShell();
+    renderRibbonLabels();
     renderHealthPill();
+    renderNavTree();
     renderStatusBar();
-  } catch (err) {
+  };
+
+  const spinnerTimer = setTimeout(() => {
+    ensureShellMounted();
+    if (!state.design && dom.stageBody) {
+      dom.stageBody.innerHTML = `
+        <div class="stage-content">
+          <div class="glass-card empty-state" style="min-height:320px;">
+            <span class="loading-spinner" style="width:28px;height:28px;border-width:3px;"></span>
+            <h3 class="empty-state-title">LuminaDOE</h3>
+            <p class="text-muted">Connecting to Rust <code>doe_core</code> statistical engine…</p>
+          </div>
+        </div>
+      `;
+    }
+  }, 80);
+
+  // 3. Await concurrent Rust health check, benchmark sample catalog, launch file & default sample
+  const [healthOutcome, samplesRes, launchFile, prefetchedDefault] = await bootFetchPromise;
+  clearTimeout(spinnerTimer);
+  ensureShellMounted();
+
+  if (!healthOutcome.ok) {
+    const err = healthOutcome.error;
     state.health = { offline: true, error: err?.message };
     renderHealthPill();
     renderStatusBar();
@@ -1960,9 +2067,14 @@ async function bootstrap() {
     return;
   }
 
+  recordLatency(performance.now() - bootFetchT0);
+  state.health = healthOutcome.value;
+  state.samples = Array.isArray(samplesRes) ? samplesRes : [];
+  renderHealthPill();
+  renderStatusBar();
+
   // 4. If launched via Windows file association (.doex / .dxpx double-click), load that file first!
   try {
-    const launchFile = await takeLaunchFile();
     if (launchFile && launchFile.content && launchFile.format) {
       const imp = await api.importText({
         format: launchFile.format,
@@ -1984,7 +2096,6 @@ async function bootstrap() {
   }
 
   // 5. Restore auto-saved local draft if present (empty localStorage falls through to default sample)
-  const draft = readAutosaveDraft();
   if (draft) {
     try {
       const savedAnalyses =
@@ -2015,10 +2126,23 @@ async function bootstrap() {
 
   // 6. Auto-load Montgomery Ex. 11.1 Chemical Process CCD & open directly on Analysis -> R1: Yield -> ANOVA
   try {
-    const t0 = performance.now();
-    const table = await api.loadSample('montgomery_ccd_chemical');
-    recordLatency(performance.now() - t0);
+    let table;
+    let precomputedAnova = null;
+    if (prefetchedDefault) {
+      if (!prefetchedDefault.ok) {
+        throw prefetchedDefault.error;
+      }
+      table = prefetchedDefault.table;
+      precomputedAnova = prefetchedDefault.precomputedAnova;
+    } else {
+      const t0 = performance.now();
+      table = await api.loadSample('montgomery_ccd_chemical');
+      recordLatency(performance.now() - t0);
+    }
     await setDesign(table);
+    if (precomputedAnova) {
+      state.anovaCache[0] = precomputedAnova;
+    }
     navigate('analysis', { responseIdx: 0, analysisTab: 'anova' });
   } catch (err) {
     toast(err?.message || 'Could not auto-load default sample.', 'warn');

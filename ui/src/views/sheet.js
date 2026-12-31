@@ -19,9 +19,12 @@ import {
 } from '../api.js';
 import { formatNum, getLang, t } from '../i18n.js';
 
-const MAX_UNDO_HISTORY = 20;
+const MAX_UNDO_HISTORY = 50;
 
 // Undo / Redo stacks scoped per active design reference identity
+// Entries are either:
+//   - { kind: 'snapshot', design: <deepClone> } for structural edits
+//   - { kind: 'cell', rowIdx, target, fieldIdx, prev, next } for O(1) inline cell edits
 let undoStack = [];
 let redoStack = [];
 let trackedDesignRef = null;
@@ -30,16 +33,24 @@ let trackedDesignRef = null;
 // if ctx.updateDesign synchronously triggers a full view re-render.
 const containerRenderGen = new WeakMap();
 
+// Track active renderSheet teardown per container so internal rerenders never
+// leak document/window/gridTable listeners.
+const containerSheetCleanup = new WeakMap();
+
 /* ==========================================================================
    Shared Helpers
    ========================================================================== */
+
+const HTML_ESCAPE_RE = /[&<>"']/;
 
 function bi(en, th) {
   return getLang() === 'th' ? th : en;
 }
 
 function escapeHtml(str) {
-  return String(str ?? '')
+  const s = String(str ?? '');
+  if (!s || !HTML_ESCAPE_RE.test(s)) return s;
+  return s
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -132,6 +143,7 @@ function formatCellNum(v) {
   if (v === null || v === undefined || v === '') return '';
   const n = Number(v);
   if (!Number.isFinite(n)) return '';
+  if (Number.isInteger(n) && Math.abs(n) < 1e10) return String(n);
   // Preserve readable precision without trailing noise
   return Number(n.toPrecision(10)).toString();
 }
@@ -184,13 +196,33 @@ function syncUndoDesignTracking(design) {
   trackedDesignRef = design;
 }
 
-function pushUndoSnapshot(design) {
-  if (!design) return;
-  undoStack.push(deepClone(design));
+function pushUndoEntry(entry) {
+  if (!entry) return;
+  undoStack.push(entry);
   if (undoStack.length > MAX_UNDO_HISTORY) {
     undoStack.shift();
   }
   redoStack = [];
+}
+
+function pushUndoSnapshot(design) {
+  if (!design) return;
+  pushUndoEntry({
+    kind: 'snapshot',
+    design: deepClone(design),
+  });
+}
+
+function pushUndoCellDelta(delta) {
+  if (!delta) return;
+  pushUndoEntry({
+    kind: 'cell',
+    rowIdx: delta.rowIdx,
+    target: delta.target,
+    fieldIdx: delta.fieldIdx ?? 0,
+    prev: delta.prev,
+    next: delta.next,
+  });
 }
 
 function getDistinctBlockCount(rows) {
@@ -1489,6 +1521,14 @@ export function renderSummary(container, ctx) {
    ========================================================================== */
 
 export function renderSheet(container, ctx) {
+  // Tear down any previous renderSheet listeners attached to this container
+  // (prevents duplicate global/grid listeners across internal rerender() calls).
+  const prevCleanup = containerSheetCleanup.get(container);
+  if (typeof prevCleanup === 'function') {
+    containerSheetCleanup.delete(container);
+    prevCleanup();
+  }
+
   const design = ctx.state?.design;
   if (!design) {
     renderEmptyDesignState(container, ctx);
@@ -1503,29 +1543,121 @@ export function renderSheet(container, ctx) {
   const factors = design.factors || [];
   const responses = design.responses || [];
   const rows = design.rows || [];
-  const ignoredCount = rows.filter((r) => r.ignored).length;
+
+  // Single-pass ignored count & sort order detection (zero intermediate arrays)
+  let ignoredCount = 0;
+  let isSortedByStd = true;
+  let isSortedByRun = rows.length > 1;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.ignored) ignoredCount += 1;
+    if (i > 0) {
+      const prev = rows[i - 1];
+      if ((prev.std_order ?? 0) > (r.std_order ?? 0)) isSortedByStd = false;
+      if ((prev.run_order ?? 0) > (r.run_order ?? 0)) isSortedByRun = false;
+    }
+  }
+  if (isSortedByStd) isSortedByRun = false;
   const activeCount = rows.length - ignoredCount;
 
-  // Detect current sort order for active button highlight
-  const isSortedByStd =
-    rows.length <= 1 ||
-    rows.every((r, i) => i === 0 || (rows[i - 1].std_order ?? 0) <= (r.std_order ?? 0));
-  const isSortedByRun =
-    rows.length > 1 &&
-    !isSortedByStd &&
-    rows.every((r, i) => i === 0 || (rows[i - 1].run_order ?? 0) <= (r.run_order ?? 0));
+  // Cached DOM refs populated right after container.innerHTML assignment
+  let gridTable = null;
+  let actEl = null;
+  let ignEl = null;
+  let undoBtn = null;
+  let undoBadge = null;
+  let redoBtn = null;
 
   function commitStructuralEdit(mutator) {
     pushUndoSnapshot(ctx.state.design);
     safeUpdateAndMaybeRerender(container, ctx, mutator, rerender);
   }
 
-  function commitInlineEdit(mutator) {
-    pushUndoSnapshot(ctx.state.design);
+  function applyCellValue(d, entry, value) {
+    const row = d.rows?.[entry.rowIdx];
+    if (!row) return false;
+    switch (entry.target) {
+      case 'factor':
+        if (!Array.isArray(row.factors)) row.factors = [];
+        row.factors[entry.fieldIdx] = value;
+        return true;
+      case 'response':
+        if (!Array.isArray(row.responses)) row.responses = [];
+        row.responses[entry.fieldIdx] = value;
+        return true;
+      case 'note':
+        row.note = value ?? '';
+        return true;
+      case 'block':
+        row.block = value;
+        return true;
+      case 'ignored':
+        row.ignored = Boolean(value);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  function syncCellDeltaToDom(entry, value) {
+    const tbody = gridTable?.tBodies?.[0];
+    const rowCount = ctx.state?.design?.rows?.length ?? 0;
+    if (!tbody || tbody.rows.length !== rowCount) return false;
+
+    const tr = tbody.rows[entry.rowIdx];
+    if (!tr || Number(tr.getAttribute('data-row-idx')) !== entry.rowIdx) return false;
+
+    switch (entry.target) {
+      case 'ignored': {
+        const cb = tr.querySelector(`[data-toggle-ignore="${entry.rowIdx}"]`);
+        if (!cb) return false;
+        const flag = Boolean(value);
+        cb.checked = flag;
+        tr.classList.toggle('row-ignored', flag);
+        return true;
+      }
+      case 'block': {
+        const inp = tr.querySelector(`[data-block-input="${entry.rowIdx}"]`);
+        if (!inp) return false;
+        inp.value = String(value ?? 1);
+        return true;
+      }
+      case 'factor': {
+        const el = tr.querySelector(
+          `[data-grid-cell="true"][data-cell-kind="factor"][data-field-idx="${entry.fieldIdx}"]`
+        );
+        if (!el) return false;
+        el.value = el.tagName === 'SELECT' ? String(value ?? '') : formatCellNum(value);
+        return true;
+      }
+      case 'response': {
+        const el = tr.querySelector(
+          `[data-grid-cell="true"][data-cell-kind="response"][data-field-idx="${entry.fieldIdx}"]`
+        );
+        if (!el) return false;
+        el.value = formatCellNum(value);
+        return true;
+      }
+      case 'note': {
+        const el = tr.querySelector('[data-grid-cell="true"][data-cell-kind="note"]');
+        if (!el) return false;
+        el.value = String(value ?? '');
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  function commitCellEdit(delta) {
+    if (delta.prev === delta.next) return;
+    pushUndoCellDelta(delta);
     // Avoid blowing away keyboard focus on single-cell edits while syncing Undo count
     const nextGen = (containerRenderGen.get(container) || 0) + 1;
     containerRenderGen.set(container, nextGen);
-    ctx.updateDesign?.(mutator);
+    ctx.updateDesign?.((d) => {
+      applyCellValue(d, delta, delta.next);
+    });
     trackedDesignRef = ctx.state?.design || null;
     updateInlineCounters();
   }
@@ -1533,13 +1665,13 @@ export function renderSheet(container, ctx) {
   function updateInlineCounters() {
     const d = ctx.state?.design;
     if (!d) return;
-    const total = d.rows?.length || 0;
-    const ign = (d.rows || []).filter((r) => r.ignored).length;
+    const rowsArr = d.rows || [];
+    const total = rowsArr.length;
+    let ign = 0;
+    for (let i = 0; i < total; i++) {
+      if (rowsArr[i].ignored) ign += 1;
+    }
     const act = total - ign;
-    const actEl = container.querySelector('[data-sheet-active-pill]');
-    const ignEl = container.querySelector('[data-sheet-ignored-pill]');
-    const undoBtn = container.querySelector('[data-action="undo"]');
-    const redoBtn = container.querySelector('[data-action="redo"]');
     if (actEl) actEl.textContent = t('sheet.activeRuns', { active: act, total });
     if (ignEl) {
       ignEl.textContent = t('sheet.ignoredRuns', { count: ign });
@@ -1547,41 +1679,83 @@ export function renderSheet(container, ctx) {
     }
     if (undoBtn) {
       undoBtn.disabled = undoStack.length === 0;
-      const badge = undoBtn.querySelector('[data-undo-count]');
-      if (badge) badge.textContent = undoStack.length > 0 ? `(${undoStack.length})` : '';
+      if (undoBadge) undoBadge.textContent = undoStack.length > 0 ? `(${undoStack.length})` : '';
     }
     if (redoBtn) {
       redoBtn.disabled = redoStack.length === 0;
     }
   }
 
+  function applyCellHistoryStep(entry, isUndo) {
+    const val = isUndo ? entry.prev : entry.next;
+    let applied = false;
+    const nextGen = (containerRenderGen.get(container) || 0) + 1;
+    containerRenderGen.set(container, nextGen);
+    ctx.updateDesign?.((d) => {
+      applied = applyCellValue(d, entry, val);
+    });
+    trackedDesignRef = ctx.state?.design || null;
+
+    if (containerRenderGen.get(container) === nextGen && container.isConnected) {
+      if (!applied || !syncCellDeltaToDom(entry, val)) {
+        rerender();
+      } else {
+        updateInlineCounters();
+      }
+    }
+  }
+
   function applyUndo() {
     if (!undoStack.length || !ctx.state?.design) return;
-    const prev = undoStack.pop();
-    redoStack.push(deepClone(ctx.state.design));
-    safeUpdateAndMaybeRerender(
-      container,
-      ctx,
-      (d) => {
-        Object.assign(d, prev);
-      },
-      rerender
-    );
+    const entry = undoStack.pop();
+    if (entry?.kind === 'cell') {
+      redoStack.push(entry);
+      applyCellHistoryStep(entry, true);
+    } else {
+      const snapDesign = entry?.kind === 'snapshot' ? entry.design : entry;
+      redoStack.push({
+        kind: 'snapshot',
+        design: deepClone(ctx.state.design),
+      });
+      safeUpdateAndMaybeRerender(
+        container,
+        ctx,
+        (d) => {
+          Object.assign(d, snapDesign);
+        },
+        rerender
+      );
+    }
     ctx.toast?.(bi('Undid last sheet edit.', 'ย้อนกลับการแก้ไขล่าสุดแล้ว'), 'info');
   }
 
   function applyRedo() {
     if (!redoStack.length || !ctx.state?.design) return;
-    const next = redoStack.pop();
-    undoStack.push(deepClone(ctx.state.design));
-    safeUpdateAndMaybeRerender(
-      container,
-      ctx,
-      (d) => {
-        Object.assign(d, next);
-      },
-      rerender
-    );
+    const entry = redoStack.pop();
+    if (entry?.kind === 'cell') {
+      undoStack.push(entry);
+      if (undoStack.length > MAX_UNDO_HISTORY) {
+        undoStack.shift();
+      }
+      applyCellHistoryStep(entry, false);
+    } else {
+      const snapDesign = entry?.kind === 'snapshot' ? entry.design : entry;
+      undoStack.push({
+        kind: 'snapshot',
+        design: deepClone(ctx.state.design),
+      });
+      if (undoStack.length > MAX_UNDO_HISTORY) {
+        undoStack.shift();
+      }
+      safeUpdateAndMaybeRerender(
+        container,
+        ctx,
+        (d) => {
+          Object.assign(d, snapDesign);
+        },
+        rerender
+      );
+    }
     ctx.toast?.(bi('Redid sheet edit.', 'ทำซ้ำการแก้ไขแล้ว'), 'info');
   }
 
@@ -1792,6 +1966,158 @@ export function renderSheet(container, ctx) {
 
   let exportMenuOpen = false;
 
+  // Precompute invariant metadata once before assembling table rows
+  const numFactors = factors.length;
+  const numResponses = responses.length;
+  const noteColPos = numFactors + numResponses;
+  const ignoredTitleEsc = escapeHtml(t('sheet.ignored'));
+  const deleteRowTitleEsc = escapeHtml(t('sheet.deleteRow'));
+  const deleteDisabledAttr = rows.length <= 1 ? ' disabled' : '';
+
+  const factorMeta = new Array(numFactors);
+  for (let fIdx = 0; fIdx < numFactors; fIdx++) {
+    const f = factors[fIdx];
+    const numeric = isNumericFactor(f);
+    let levels = null;
+    if (!numeric) {
+      const rawLevels = f.levels || [];
+      levels = new Array(rawLevels.length);
+      for (let li = 0; li < rawLevels.length; li++) {
+        const rawStr = String(rawLevels[li]);
+        levels[li] = { raw: rawStr, esc: escapeHtml(rawStr) };
+      }
+    }
+    factorMeta[fIdx] = { numeric, levels };
+  }
+
+  const pointTypeCache = new Map();
+  function getPointTypeInfo(pt) {
+    let info = pointTypeCache.get(pt);
+    if (!info) {
+      info = {
+        rowClass: pointTypeRowClass(pt),
+        badgeClass: pointTypeBadgeClass(pt),
+        labelEsc: escapeHtml(t(`sheet.pointType.${pt}`)),
+      };
+      pointTypeCache.set(pt, info);
+    }
+    return info;
+  }
+
+  // Flat array push + single join avoids deeply nested template allocations on 300-1,000+ rows
+  const tbodyParts = [];
+  for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+    const row = rows[rIdx];
+    const pt = row.point_type || 'Custom';
+    const ptInfo = getPointTypeInfo(pt);
+    const trClass = ptInfo.rowClass
+      ? row.ignored
+        ? `${ptInfo.rowClass} row-ignored`
+        : ptInfo.rowClass
+      : row.ignored
+        ? 'row-ignored'
+        : '';
+
+    tbodyParts.push(
+      '<tr class="',
+      trClass,
+      '" data-row-idx="',
+      rIdx,
+      '"><td class="text-center cell-ignore-toggle"><input type="checkbox" data-toggle-ignore="',
+      rIdx,
+      row.ignored ? '" checked title="' : '" title="',
+      ignoredTitleEsc,
+      '" /></td><td class="num text-muted">',
+      escapeHtml(row.std_order ?? rIdx + 1),
+      '</td><td class="num">',
+      escapeHtml(row.run_order ?? rIdx + 1),
+      '</td><td class="cell-editable"><input type="number" min="1" step="1" class="cell-input num" style="min-width:48px;" data-block-input="',
+      rIdx,
+      '" value="',
+      escapeHtml(row.block ?? 1),
+      '" /></td><td><span class="glass-badge ',
+      ptInfo.badgeClass,
+      '">',
+      ptInfo.labelEsc,
+      '</span></td>'
+    );
+
+    const rowFactors = row.factors;
+    for (let fIdx = 0; fIdx < numFactors; fIdx++) {
+      const fm = factorMeta[fIdx];
+      const val = rowFactors ? rowFactors[fIdx] : undefined;
+      if (fm.numeric) {
+        tbodyParts.push(
+          '<td class="cell-editable"><input type="text" inputmode="decimal" class="cell-input num" data-grid-cell="true" data-row="',
+          rIdx,
+          '" data-col-pos="',
+          fIdx,
+          '" data-cell-kind="factor" data-field-idx="',
+          fIdx,
+          '" value="',
+          formatCellNum(val),
+          '" /></td>'
+        );
+      } else {
+        const valStr = String(val);
+        tbodyParts.push(
+          '<td class="cell-editable"><select class="cell-select" data-grid-cell="true" data-row="',
+          rIdx,
+          '" data-col-pos="',
+          fIdx,
+          '" data-cell-kind="factor" data-field-idx="',
+          fIdx,
+          '">'
+        );
+        const lvls = fm.levels;
+        for (let li = 0; li < lvls.length; li++) {
+          const lv = lvls[li];
+          tbodyParts.push(
+            '<option value="',
+            lv.esc,
+            valStr === lv.raw ? '" selected>' : '">',
+            lv.esc,
+            '</option>'
+          );
+        }
+        tbodyParts.push('</select></td>');
+      }
+    }
+
+    const rowResponses = row.responses;
+    for (let respIdx = 0; respIdx < numResponses; respIdx++) {
+      const val = rowResponses ? rowResponses[respIdx] : null;
+      tbodyParts.push(
+        '<td class="cell-editable"><input type="text" inputmode="decimal" class="cell-input num" placeholder="—" data-grid-cell="true" data-row="',
+        rIdx,
+        '" data-col-pos="',
+        numFactors + respIdx,
+        '" data-cell-kind="response" data-field-idx="',
+        respIdx,
+        '" value="',
+        formatCellNum(val),
+        '" /></td>'
+      );
+    }
+
+    tbodyParts.push(
+      '<td class="cell-editable"><input type="text" class="cell-input" data-grid-cell="true" data-row="',
+      rIdx,
+      '" data-col-pos="',
+      noteColPos,
+      '" data-cell-kind="note" data-field-idx="0" value="',
+      row.note ? escapeHtml(row.note) : '',
+      '" placeholder="" /></td><td class="text-center"><button type="button" class="glass-btn glass-btn-ghost glass-btn-sm glass-btn-icon" data-delete-row="',
+      rIdx,
+      '"',
+      deleteDisabledAttr,
+      ' title="',
+      deleteRowTitleEsc,
+      '">✕</button></td></tr>'
+    );
+  }
+  const tbodyHtml = tbodyParts.join('');
+
   container.innerHTML = `
     <div class="stage-content">
       <div class="view-header">
@@ -1915,142 +2241,7 @@ export function renderSheet(container, ctx) {
                 <th class="col-meta text-center" style="width:46px;"></th>
               </tr>
             </thead>
-            <tbody>
-              ${rows
-                .map((row, rIdx) => {
-                  const pt = row.point_type || 'Custom';
-                  const ptLabel = t(`sheet.pointType.${pt}`);
-                  const trClasses = [
-                    pointTypeRowClass(pt),
-                    row.ignored ? 'row-ignored' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
-
-                  const factorCells = factors
-                    .map((f, fIdx) => {
-                      const colPos = fIdx;
-                      const val = row.factors?.[fIdx];
-                      if (isNumericFactor(f)) {
-                        return `
-                          <td class="cell-editable">
-                            <input
-                              type="text"
-                              inputmode="decimal"
-                              class="cell-input num"
-                              data-grid-cell="true"
-                              data-row="${rIdx}"
-                              data-col-pos="${colPos}"
-                              data-cell-kind="factor"
-                              data-field-idx="${fIdx}"
-                              value="${escapeHtml(formatCellNum(val))}"
-                            />
-                          </td>
-                        `;
-                      }
-                      const levels = f.levels || [];
-                      return `
-                        <td class="cell-editable">
-                          <select
-                            class="cell-select"
-                            data-grid-cell="true"
-                            data-row="${rIdx}"
-                            data-col-pos="${colPos}"
-                            data-cell-kind="factor"
-                            data-field-idx="${fIdx}"
-                          >
-                            ${levels
-                              .map(
-                                (lv) =>
-                                  `<option value="${escapeHtml(lv)}" ${String(val) === String(lv) ? 'selected' : ''}>${escapeHtml(lv)}</option>`
-                              )
-                              .join('')}
-                          </select>
-                        </td>
-                      `;
-                    })
-                    .join('');
-
-                  const respCells = responses
-                    .map((r, respIdx) => {
-                      const colPos = factors.length + respIdx;
-                      const val = row.responses?.[respIdx];
-                      return `
-                        <td class="cell-editable">
-                          <input
-                            type="text"
-                            inputmode="decimal"
-                            class="cell-input num"
-                            placeholder="—"
-                            data-grid-cell="true"
-                            data-row="${rIdx}"
-                            data-col-pos="${colPos}"
-                            data-cell-kind="response"
-                            data-field-idx="${respIdx}"
-                            value="${escapeHtml(formatCellNum(val))}"
-                          />
-                        </td>
-                      `;
-                    })
-                    .join('');
-
-                  const noteColPos = factors.length + responses.length;
-
-                  return `
-                    <tr class="${trClasses}" data-row-idx="${rIdx}">
-                      <td class="text-center cell-ignore-toggle">
-                        <input
-                          type="checkbox"
-                          data-toggle-ignore="${rIdx}"
-                          ${row.ignored ? 'checked' : ''}
-                          title="${escapeHtml(t('sheet.ignored'))}"
-                        />
-                      </td>
-                      <td class="num text-muted">${escapeHtml(row.std_order ?? rIdx + 1)}</td>
-                      <td class="num">${escapeHtml(row.run_order ?? rIdx + 1)}</td>
-                      <td class="cell-editable">
-                        <input
-                          type="number"
-                          min="1"
-                          step="1"
-                          class="cell-input num"
-                          style="min-width:48px;"
-                          data-block-input="${rIdx}"
-                          value="${escapeHtml(row.block ?? 1)}"
-                        />
-                      </td>
-                      <td>
-                        <span class="glass-badge ${pointTypeBadgeClass(pt)}">${escapeHtml(ptLabel)}</span>
-                      </td>
-                      ${factorCells}
-                      ${respCells}
-                      <td class="cell-editable">
-                        <input
-                          type="text"
-                          class="cell-input"
-                          data-grid-cell="true"
-                          data-row="${rIdx}"
-                          data-col-pos="${noteColPos}"
-                          data-cell-kind="note"
-                          data-field-idx="0"
-                          value="${escapeHtml(row.note || '')}"
-                          placeholder=""
-                        />
-                      </td>
-                      <td class="text-center">
-                        <button
-                          type="button"
-                          class="glass-btn glass-btn-ghost glass-btn-sm glass-btn-icon"
-                          data-delete-row="${rIdx}"
-                          ${rows.length <= 1 ? 'disabled' : ''}
-                          title="${escapeHtml(t('sheet.deleteRow'))}"
-                        >✕</button>
-                      </td>
-                    </tr>
-                  `;
-                })
-                .join('')}
-            </tbody>
+            <tbody>${tbodyHtml}</tbody>
           </table>
         </div>
 
@@ -2073,7 +2264,12 @@ export function renderSheet(container, ctx) {
   // Track last focused grid cell for Paste button convenience
   let lastFocusedCell = { row: 0, colPos: factors.length };
 
-  const gridTable = container.querySelector('[data-doe-grid="true"]');
+  gridTable = container.querySelector('[data-doe-grid="true"]');
+  actEl = container.querySelector('[data-sheet-active-pill]');
+  ignEl = container.querySelector('[data-sheet-ignored-pill]');
+  undoBtn = container.querySelector('[data-action="undo"]');
+  undoBadge = undoBtn ? undoBtn.querySelector('[data-undo-count]') : null;
+  redoBtn = container.querySelector('[data-action="redo"]');
 
   // Toolbar Actions
   container.querySelector('[data-action="sort-std"]')?.addEventListener('click', () => {
@@ -2108,8 +2304,8 @@ export function renderSheet(container, ctx) {
     ctx.toast?.(bi('Added new custom run row.', 'เพิ่มแถวการทดลองใหม่แล้ว'), 'good');
   });
 
-  container.querySelector('[data-action="undo"]')?.addEventListener('click', applyUndo);
-  container.querySelector('[data-action="redo"]')?.addEventListener('click', applyRedo);
+  undoBtn?.addEventListener('click', applyUndo);
+  redoBtn?.addEventListener('click', applyRedo);
 
   container.querySelector('[data-action="copy-tsv"]')?.addEventListener('click', async () => {
     try {
@@ -2187,112 +2383,161 @@ export function renderSheet(container, ctx) {
   };
   window.addEventListener('keydown', onWindowKeyDown);
 
-  // Ignore checkbox toggles
-  gridTable?.querySelectorAll('[data-toggle-ignore]').forEach((cb) => {
-    cb.addEventListener('change', (e) => {
-      const rIdx = Number(cb.getAttribute('data-toggle-ignore'));
-      const checked = e.target.checked;
-      const tr = cb.closest('tr');
+  // =========================================================================
+  // O(1) Event Delegation on gridTable (5 listeners total regardless of rows)
+  // =========================================================================
+
+  // 1. Track last focused grid cell for Paste button convenience
+  const onGridFocusIn = (e) => {
+    const cell = e.target?.closest?.('[data-grid-cell="true"]');
+    if (!cell || !gridTable.contains(cell)) return;
+    lastFocusedCell = {
+      row: Number(cell.getAttribute('data-row')) || 0,
+      colPos: Number(cell.getAttribute('data-col-pos')) || 0,
+    };
+  };
+
+  // 2. Dispatch scalar cell edits (ignore toggle, block integer, factor/response/note cells)
+  const onGridChange = (e) => {
+    const target = e.target;
+    if (!(target instanceof Element) || !gridTable.contains(target)) return;
+
+    // Ignore checkbox toggle
+    if (target.hasAttribute('data-toggle-ignore')) {
+      const rIdx = Number(target.getAttribute('data-toggle-ignore'));
+      const checked = Boolean(target.checked);
+      const tr = target.closest('tr');
       if (tr) tr.classList.toggle('row-ignored', checked);
-      commitInlineEdit((d) => {
-        if (d.rows[rIdx]) d.rows[rIdx].ignored = checked;
+      const prev = Boolean(ctx.state?.design?.rows?.[rIdx]?.ignored);
+      commitCellEdit({
+        rowIdx: rIdx,
+        target: 'ignored',
+        fieldIdx: 0,
+        prev,
+        next: checked,
       });
-    });
-  });
+      return;
+    }
 
-  // Block integer edits
-  gridTable?.querySelectorAll('[data-block-input]').forEach((inp) => {
-    inp.addEventListener('change', (e) => {
-      const rIdx = Number(inp.getAttribute('data-block-input'));
-      const val = Math.max(1, Math.round(Number(e.target.value) || 1));
-      e.target.value = String(val);
-      commitInlineEdit((d) => {
-        if (d.rows[rIdx]) d.rows[rIdx].block = val;
+    // Block integer edit
+    if (target.hasAttribute('data-block-input')) {
+      const rIdx = Number(target.getAttribute('data-block-input'));
+      const val = Math.max(1, Math.round(Number(target.value) || 1));
+      target.value = String(val);
+      const prev = ctx.state?.design?.rows?.[rIdx]?.block ?? 1;
+      commitCellEdit({
+        rowIdx: rIdx,
+        target: 'block',
+        fieldIdx: 0,
+        prev,
+        next: val,
       });
-    });
-  });
+      return;
+    }
 
-  // Delete row buttons
-  gridTable?.querySelectorAll('[data-delete-row]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const rIdx = Number(btn.getAttribute('data-delete-row'));
-      if ((ctx.state?.design?.rows?.length || 0) <= 1) return;
-      commitStructuralEdit((d) => {
-        d.rows.splice(rIdx, 1);
-      });
-    });
-  });
+    // Editable grid cells (factor / response / note)
+    if (target.getAttribute('data-grid-cell') !== 'true') return;
+    const rIdx = Number(target.getAttribute('data-row'));
+    const cellKind = target.getAttribute('data-cell-kind');
+    const fieldIdx = Number(target.getAttribute('data-field-idx'));
+    const raw = target.value;
+    const curRow = ctx.state?.design?.rows?.[rIdx];
+    if (!curRow) return;
 
-  // Grid cell focus tracking, editing, keyboard vertical navigation, and live multi-cell paste!
-  gridTable?.querySelectorAll('[data-grid-cell="true"]').forEach((el) => {
-    const rIdx = Number(el.getAttribute('data-row'));
-    const colPos = Number(el.getAttribute('data-col-pos'));
-    const cellKind = el.getAttribute('data-cell-kind');
-    const fieldIdx = Number(el.getAttribute('data-field-idx'));
-
-    el.addEventListener('focus', () => {
-      lastFocusedCell = { row: rIdx, colPos };
-    });
-
-    el.addEventListener('change', (e) => {
-      const raw = e.target.value;
-      if (cellKind === 'factor') {
-        const fDef = ctx.state?.design?.factors?.[fieldIdx];
-        if (!fDef) return;
-        if (isNumericFactor(fDef)) {
-          const parsed = parseNullableNumber(raw);
-          if (!parsed.ok || parsed.value === null) {
-            ctx.toast?.(bi('Factor value must be numeric.', 'ค่าปัจจัยต้องเป็นตัวเลข'), 'error');
-            e.target.value = formatCellNum(ctx.state.design.rows[rIdx]?.factors?.[fieldIdx]);
-            return;
-          }
-          commitInlineEdit((d) => {
-            if (d.rows[rIdx]) d.rows[rIdx].factors[fieldIdx] = parsed.value;
-          });
-        } else {
-          commitInlineEdit((d) => {
-            if (d.rows[rIdx]) d.rows[rIdx].factors[fieldIdx] = raw;
-          });
-        }
-      } else if (cellKind === 'response') {
+    if (cellKind === 'factor') {
+      const fDef = ctx.state?.design?.factors?.[fieldIdx];
+      if (!fDef) return;
+      if (isNumericFactor(fDef)) {
         const parsed = parseNullableNumber(raw);
-        if (!parsed.ok) {
-          ctx.toast?.(
-            bi('Response must be a finite number or blank.', 'ค่าผลตอบสนองต้องเป็นตัวเลขหรือปล่อยว่าง'),
-            'error'
-          );
-          e.target.value = formatCellNum(ctx.state.design.rows[rIdx]?.responses?.[fieldIdx]);
+        if (!parsed.ok || parsed.value === null) {
+          ctx.toast?.(bi('Factor value must be numeric.', 'ค่าปัจจัยต้องเป็นตัวเลข'), 'error');
+          target.value = formatCellNum(curRow.factors?.[fieldIdx]);
           return;
         }
-        commitInlineEdit((d) => {
-          if (d.rows[rIdx]) d.rows[rIdx].responses[fieldIdx] = parsed.value;
+        const prev = curRow.factors?.[fieldIdx];
+        commitCellEdit({
+          rowIdx: rIdx,
+          target: 'factor',
+          fieldIdx,
+          prev,
+          next: parsed.value,
         });
-      } else if (cellKind === 'note') {
-        commitInlineEdit((d) => {
-          if (d.rows[rIdx]) d.rows[rIdx].note = raw;
+      } else {
+        const prev = curRow.factors?.[fieldIdx] ?? '';
+        commitCellEdit({
+          rowIdx: rIdx,
+          target: 'factor',
+          fieldIdx,
+          prev,
+          next: raw,
         });
       }
-    });
-
-    // Spreadsheet-style Enter / ArrowDown / ArrowUp vertical navigation
-    el.addEventListener('keydown', (e) => {
-      if (el.tagName === 'SELECT') return;
-      if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        const delta = e.key === 'ArrowUp' ? -1 : 1;
-        const targetRow = rIdx + delta;
-        const nextInput = gridTable.querySelector(
-          `[data-grid-cell="true"][data-row="${targetRow}"][data-col-pos="${colPos}"]`
+    } else if (cellKind === 'response') {
+      const parsed = parseNullableNumber(raw);
+      if (!parsed.ok) {
+        ctx.toast?.(
+          bi('Response must be a finite number or blank.', 'ค่าผลตอบสนองต้องเป็นตัวเลขหรือปล่อยว่าง'),
+          'error'
         );
-        if (nextInput) {
-          e.preventDefault();
-          nextInput.focus();
-          if (typeof nextInput.select === 'function') nextInput.select();
-        }
+        target.value = formatCellNum(curRow.responses?.[fieldIdx]);
+        return;
       }
-    });
-  });
+      const prev = curRow.responses?.[fieldIdx] ?? null;
+      commitCellEdit({
+        rowIdx: rIdx,
+        target: 'response',
+        fieldIdx,
+        prev,
+        next: parsed.value,
+      });
+    } else if (cellKind === 'note') {
+      const prev = curRow.note ?? '';
+      commitCellEdit({
+        rowIdx: rIdx,
+        target: 'note',
+        fieldIdx: 0,
+        prev,
+        next: raw,
+      });
+    }
+  };
 
-  // Live multi-cell Excel TSV paste directly inside the grid!
+  // 3. Delete row button clicks
+  const onGridClick = (e) => {
+    const btn = e.target?.closest?.('[data-delete-row]');
+    if (!btn || !gridTable.contains(btn) || btn.disabled) return;
+    const rIdx = Number(btn.getAttribute('data-delete-row'));
+    if ((ctx.state?.design?.rows?.length || 0) <= 1) return;
+    commitStructuralEdit((d) => {
+      d.rows.splice(rIdx, 1);
+    });
+  };
+
+  // 4. Spreadsheet-style Enter / ArrowDown / ArrowUp vertical navigation (O(1) row lookup)
+  const onGridKeyDown = (e) => {
+    if (e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const cell = e.target?.closest?.('[data-grid-cell="true"]');
+    if (!cell || !gridTable.contains(cell) || cell.tagName === 'SELECT') return;
+    const rIdx = Number(cell.getAttribute('data-row'));
+    const colPos = Number(cell.getAttribute('data-col-pos'));
+    const targetRow = rIdx + (e.key === 'ArrowUp' ? -1 : 1);
+    if (targetRow < 0) return;
+
+    const targetTr = gridTable.tBodies?.[0]?.rows?.[targetRow];
+    const nextInput =
+      targetTr && Number(targetTr.getAttribute('data-row-idx')) === targetRow
+        ? targetTr.querySelector(`[data-grid-cell="true"][data-col-pos="${colPos}"]`)
+        : gridTable.querySelector(
+            `[data-grid-cell="true"][data-row="${targetRow}"][data-col-pos="${colPos}"]`
+          );
+    if (nextInput) {
+      e.preventDefault();
+      nextInput.focus();
+      if (typeof nextInput.select === 'function') nextInput.select();
+    }
+  };
+
+  // 5. Live multi-cell Excel TSV paste directly inside the grid!
   const onGridPaste = (e) => {
     const target = e.target?.closest?.('[data-grid-cell="true"]');
     if (!target) return;
@@ -2308,12 +2553,34 @@ export function renderSheet(container, ctx) {
     const startCol = Number(target.getAttribute('data-col-pos')) || 0;
     applyTsvPaste(text, startRow, startCol);
   };
-  gridTable?.addEventListener('paste', onGridPaste);
 
-  return () => {
+  if (gridTable) {
+    gridTable.addEventListener('focusin', onGridFocusIn);
+    gridTable.addEventListener('change', onGridChange);
+    gridTable.addEventListener('click', onGridClick);
+    gridTable.addEventListener('keydown', onGridKeyDown);
+    gridTable.addEventListener('paste', onGridPaste);
+  }
+
+  const teardown = () => {
     document.removeEventListener('click', onDocClick);
     window.removeEventListener('keydown', onWindowKeyDown);
-    gridTable?.removeEventListener('paste', onGridPaste);
+    if (gridTable) {
+      gridTable.removeEventListener('focusin', onGridFocusIn);
+      gridTable.removeEventListener('change', onGridChange);
+      gridTable.removeEventListener('click', onGridClick);
+      gridTable.removeEventListener('keydown', onGridKeyDown);
+      gridTable.removeEventListener('paste', onGridPaste);
+    }
+  };
+  containerSheetCleanup.set(container, teardown);
+
+  return () => {
+    const activeTeardown = containerSheetCleanup.get(container);
+    if (typeof activeTeardown === 'function') {
+      containerSheetCleanup.delete(container);
+      activeTeardown();
+    }
   };
 }
 
