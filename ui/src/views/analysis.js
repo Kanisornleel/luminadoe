@@ -104,6 +104,19 @@ function biText(en, th) {
   return getLang() === 'th' ? th : en;
 }
 
+function postHocMethodLabel(method) {
+  if (method === 'Dunnett') {
+    return biText("Dunnett's Test (vs. Control)", 'Dunnett (เทียบกลุ่มควบคุม)');
+  }
+  if (method === 'GamesHowell') {
+    return biText('Games-Howell (Unequal Variances)', 'Games-Howell (ความแปรปรวนไม่เท่ากัน)');
+  }
+  if (method === 'TukeyHsd' || method === 'FisherLsd' || method === 'Bonferroni') {
+    return t(`postHoc.${method}`);
+  }
+  return String(method || '');
+}
+
 function getTheme(ctx) {
   return (
     ctx?.state?.theme ||
@@ -414,6 +427,8 @@ function getOrInitUiState(design, respIdx) {
       anovaReport: null,
       postHocFactorIdx: catIdx.length > 0 ? catIdx[0] : null,
       postHocMethod: 'TukeyHsd',
+      postHocControlLevel:
+        catIdx.length > 0 ? (getFactorLevels(design.factors[catIdx[0]])[0] ?? null) : null,
       postHocReport: null,
       // Tab 6 Diagnostics
       diagReport: null,
@@ -2562,6 +2577,30 @@ export function renderAnalysis(container, ctx) {
         if (!catIndices.includes(ui.postHocFactorIdx)) {
           ui.postHocFactorIdx = catIndices[0];
         }
+        const validPhMethods = ['TukeyHsd', 'FisherLsd', 'Bonferroni', 'Dunnett', 'GamesHowell'];
+        if (!validPhMethods.includes(ui.postHocMethod)) {
+          ui.postHocMethod = 'TukeyHsd';
+        }
+
+        const getActiveFactorLevels = () => {
+          const f = design.factors?.[ui.postHocFactorIdx];
+          const declared = getFactorLevels(f).map((lv) => String(lv));
+          const activeSet = new Set();
+          for (const row of design.rows || []) {
+            if (row?.ignored) continue;
+            const v = row?.factors?.[ui.postHocFactorIdx];
+            const y = row?.responses?.[respIdx];
+            if (v !== undefined && v !== null && String(v) !== '' && isFiniteNum(y)) {
+              activeSet.add(String(v));
+            }
+          }
+          if (declared.length > 0) {
+            const present = declared.filter((lv) => activeSet.has(lv));
+            return present.length > 0 ? present : declared;
+          }
+          return [...activeSet];
+        };
+
         const phPanel = document.createElement('div');
         phPanel.className = 'glass-panel p-4 flex-col gap-3';
         phPanel.innerHTML = `
@@ -2581,11 +2620,14 @@ export function renderAnalysis(container, ctx) {
                   })
                   .join('')}
               </select>
-              <select class="glass-select sm" style="width: 145px;" data-ph-method>
+              <select class="glass-select sm" style="width: auto; min-width: 210px;" data-ph-method>
                 <option value="TukeyHsd"${ui.postHocMethod === 'TukeyHsd' ? ' selected' : ''}>${esc(t('postHoc.TukeyHsd'))}</option>
                 <option value="FisherLsd"${ui.postHocMethod === 'FisherLsd' ? ' selected' : ''}>${esc(t('postHoc.FisherLsd'))}</option>
                 <option value="Bonferroni"${ui.postHocMethod === 'Bonferroni' ? ' selected' : ''}>${esc(t('postHoc.Bonferroni'))}</option>
+                <option value="Dunnett"${ui.postHocMethod === 'Dunnett' ? ' selected' : ''}>${esc(postHocMethodLabel('Dunnett'))}</option>
+                <option value="GamesHowell"${ui.postHocMethod === 'GamesHowell' ? ' selected' : ''}>${esc(postHocMethodLabel('GamesHowell'))}</option>
               </select>
+              <span class="flex items-center gap-1" data-ph-control-wrap></span>
             </div>
           </div>
           <div class="flex-col gap-3" data-ph-body></div>
@@ -2593,27 +2635,170 @@ export function renderAnalysis(container, ctx) {
         out.appendChild(phPanel);
 
         const phBody = phPanel.querySelector('[data-ph-body]');
+        const methodSelectEl = phPanel.querySelector('[data-ph-method]');
+        const controlWrapEl = phPanel.querySelector('[data-ph-control-wrap]');
+        let phReqSeq = 0;
+
+        const syncControlSelector = () => {
+          const levels = getActiveFactorLevels();
+          if (!levels.includes(ui.postHocControlLevel)) {
+            ui.postHocControlLevel = levels[0] ?? null;
+          }
+          if (!controlWrapEl) return;
+          if (ui.postHocMethod !== 'Dunnett') {
+            controlWrapEl.innerHTML = '';
+            return;
+          }
+          controlWrapEl.innerHTML = `
+            <label class="flex items-center gap-1" style="font-size: var(--text-xs); color: var(--text-muted); white-space: nowrap;">
+              <span>${esc(biText('Control:', 'กลุ่มควบคุม:'))}</span>
+              <select class="glass-select sm" style="width: auto; min-width: 118px;" data-posthoc-control aria-label="${esc(biText('Control Level', 'ระดับกลุ่มควบคุม'))}">
+                ${levels
+                  .map(
+                    (lv) =>
+                      `<option value="${esc(lv)}"${ui.postHocControlLevel === lv ? ' selected' : ''}>${esc(lv)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </label>
+          `;
+          controlWrapEl.querySelector('[data-posthoc-control]')?.addEventListener('change', (e) => {
+            ui.postHocControlLevel = e.target.value;
+            loadPostHoc();
+          });
+        };
 
         const loadPostHoc = async () => {
+          const myPhSeq = ++phReqSeq;
           phBody.innerHTML = `<div class="empty-state" style="padding: 18px;"><span class="loading-spinner"></span><p>${esc(t('common.loading'))}</p></div>`;
           try {
-            const ph = await api.postHoc({
+            const payload = {
               table: design,
               config: getConfig(),
               factor_index: ui.postHocFactorIdx,
               method: ui.postHocMethod,
-            });
-            if (destroyed || seq !== tabReqSeq) return;
+            };
+            if (ui.postHocMethod === 'Dunnett' && ui.postHocControlLevel != null) {
+              payload.control_level = ui.postHocControlLevel;
+            }
+            const ph = await api.postHoc(payload);
+            if (destroyed || seq !== tabReqSeq || myPhSeq !== phReqSeq) return;
             ui.postHocReport = ph;
+
+            const isDunnett = ph.method === 'Dunnett';
+            const isGamesHowell = ph.method === 'GamesHowell';
+            const methodLabel = postHocMethodLabel(ph.method);
+            const alphaVal = isFiniteNum(ph.alpha) ? ph.alpha : 0.05;
+            const ciPct = Math.round((1 - alphaVal) * 100);
+
+            if (isDunnett && ph.control_level != null) {
+              ui.postHocControlLevel = ph.control_level;
+              const ctrlSel = controlWrapEl?.querySelector('[data-posthoc-control]');
+              if (ctrlSel && ctrlSel.value !== ph.control_level) {
+                ctrlSel.value = ph.control_level;
+              }
+            }
+
+            const cldNoteText = isDunnett
+              ? biText(
+                  `Control = reference group (${ph.control_level || ''}); A = not significantly different from Control; B = significantly different from Control (α = ${alphaVal}).`,
+                  `Control = กลุ่มอ้างอิง (${ph.control_level || ''}); A = ไม่แตกต่างจากกลุ่มควบคุมอย่างมีนัยสำคัญ; B = แตกต่างจากกลุ่มควบคุมอย่างมีนัยสำคัญ (α = ${alphaVal})`
+                )
+              : t('postHoc.cldNote', { alpha: alphaVal });
+
+            const fmtDf = (d) =>
+              isFiniteNum(d)
+                ? Math.abs(d - Math.round(d)) < 1e-6
+                  ? String(Math.round(d))
+                  : formatNum(d, 1)
+                : '—';
+            const fmtPExpr = (p) => {
+              const s = formatP(p);
+              return s.startsWith('<') ? `p ${s}` : `p = ${s}`;
+            };
+
+            const vt = ph.variance_test || null;
+            const vtOk = Boolean(vt?.equal_variances_assumed);
+            const vtMsg = vt
+              ? getLang() === 'th'
+                ? vt.message_th || vt.message_en || ''
+                : vt.message_en || vt.message_th || ''
+              : '';
+            const showSwitchGh = Boolean(vt && !vtOk && ui.postHocMethod !== 'GamesHowell');
+
+            const varianceStripHtml = vt
+              ? `
+                <div class="${vtOk ? 'alert-good' : 'alert-warning'}" data-ph-variance-strip style="align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
+                  <div class="flex-col gap-1" style="flex: 1; min-width: 240px;">
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <strong style="font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-secondary);">
+                        ${esc(biText('Homogeneity of Variance Check', 'การตรวจสอบความเท่ากันของความแปรปรวน'))}
+                      </strong>
+                      <span class="glass-badge ${vtOk ? 'badge-good' : 'badge-warn'}">
+                        ${esc(
+                          vtOk
+                            ? biText('Equal Variances OK', 'ความแปรปรวนเท่ากัน (OK)')
+                            : biText('Unequal Variances (Use Games-Howell)', 'ความแปรปรวนไม่เท่ากัน (แนะนำ Games-Howell)')
+                        )}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-3 flex-wrap mono" style="font-size: var(--text-xs); color: var(--text-primary);">
+                      <span>
+                        <strong>Brown-Forsythe Levene:</strong>
+                        F(${esc(fmtDf(vt.levene_bf_df1))}, ${esc(fmtDf(vt.levene_bf_df2))}) = ${esc(formatNum(vt.levene_bf_f, 4))}, ${esc(fmtPExpr(vt.levene_bf_p))}
+                      </span>
+                      <span>
+                        <strong>Bartlett:</strong>
+                        χ²(${esc(fmtDf(vt.bartlett_df))}) = ${esc(formatNum(vt.bartlett_chi2, 4))}, ${esc(fmtPExpr(vt.bartlett_p))}
+                      </span>
+                    </div>
+                    ${vtMsg ? `<div style="font-size: var(--text-xs); color: var(--text-secondary);">${esc(vtMsg)}</div>` : ''}
+                  </div>
+                  ${
+                    showSwitchGh
+                      ? `<button type="button" class="glass-btn glass-btn-sm" data-switch-games-howell>${esc(
+                          biText('Switch to Games-Howell', 'สลับเป็น Games-Howell')
+                        )}</button>`
+                      : ''
+                  }
+                </div>
+              `
+              : '';
+
+            const critLabel = isGamesHowell
+              ? biText('Mean Critical q', 'ค่าวิกฤต q เฉลี่ย')
+              : isDunnett
+                ? biText('Dunnett d_crit', 'ค่าวิกฤต Dunnett d')
+                : biText('Critical Value', 'ค่าวิกฤต');
+
+            const pairsTitle = isDunnett
+              ? biText(
+                  `Comparisons vs. Control (${ph.control_level || ''})`,
+                  `การเปรียบเทียบกับกลุ่มควบคุม (${ph.control_level || ''})`
+                )
+              : t('postHoc.pairwise');
+
+            const pairsArr = Array.isArray(ph.pairs) ? ph.pairs : [];
 
             phBody.innerHTML = `
               <div class="flex items-center gap-2 flex-wrap">
-                <span class="glass-pill">${esc(t(`postHoc.${ph.method}`))}</span>
-                <span class="glass-pill">df<sub>res</sub> = ${esc(ph.df_res)}</span>
-                <span class="glass-pill">MS<sub>res</sub> = ${esc(formatNum(ph.ms_res, 4))}</span>
-                <span class="glass-pill">${esc(biText('Critical Value', 'ค่าวิกฤต'))} = ${esc(formatNum(ph.critical_value, 4))}</span>
-                <span class="glass-pill">α = ${esc(ph.alpha)}</span>
+                <span class="glass-pill">${esc(methodLabel)}</span>
+                ${
+                  isDunnett && ph.control_level
+                    ? `<span class="glass-pill">${esc(biText('Control', 'กลุ่มควบคุม'))} = <strong>${esc(ph.control_level)}</strong></span>`
+                    : ''
+                }
+                ${
+                  isGamesHowell
+                    ? `<span class="glass-pill">${esc(biText('Welch-Satterthwaite df (per pair)', 'Welch-Satterthwaite df (รายคู่)'))}</span>`
+                    : `<span class="glass-pill">df<sub>res</sub> = ${esc(ph.df_res)}</span>
+                       <span class="glass-pill">MS<sub>res</sub> = ${esc(formatNum(ph.ms_res, 4))}</span>`
+                }
+                <span class="glass-pill">${esc(critLabel)} = ${esc(formatNum(ph.critical_value, 4))}</span>
+                <span class="glass-pill">α = ${esc(alphaVal)}</span>
               </div>
+
+              ${varianceStripHtml}
 
               <div class="two-col">
                 <div class="scientific-surface">
@@ -2629,40 +2814,50 @@ export function renderAnalysis(container, ctx) {
                           <th class="num">${esc(t('postHoc.n'))}</th>
                           <th class="num">LS ${esc(t('postHoc.mean'))}</th>
                           <th class="num">${esc(t('postHoc.se'))}</th>
-                          <th class="num">95% CI</th>
+                          <th class="num">${esc(ciPct)}% CI</th>
                           <th>${esc(t('postHoc.cldGroup'))}</th>
                         </tr>
                       </thead>
                       <tbody>
                         ${(ph.levels || [])
-                          .map(
-                            (lv) => `
-                          <tr>
-                            <td style="font-weight: 600;">${esc(lv.level)}</td>
-                            <td class="num">${esc(lv.n)}</td>
-                            <td class="num">${esc(formatNum(lv.ls_mean, 4))}</td>
-                            <td class="num">${esc(formatNum(lv.std_error, 4))}</td>
-                            <td class="num">[${esc(formatNum(lv.ci_low, 3))}, ${esc(formatNum(lv.ci_high, 3))}]</td>
-                            <td>
-                              <span class="glass-badge badge-primary mono" style="font-weight: 700; font-size: var(--text-xs);">
-                                ${esc(lv.grouping_letters || '—')}
-                              </span>
-                            </td>
-                          </tr>
-                        `
-                          )
+                          .map((lv) => {
+                            const grp = lv.grouping_letters || '—';
+                            const isCtrlRow =
+                              grp === 'Control' || (isDunnett && ph.control_level != null && lv.level === ph.control_level);
+                            const badgeCls = isCtrlRow
+                              ? 'badge-violet'
+                              : isDunnett && grp === 'B'
+                                ? 'badge-sig'
+                                : isDunnett && grp === 'A'
+                                  ? 'badge-neutral'
+                                  : 'badge-primary';
+                            return `
+                              <tr${isCtrlRow ? ' style="background: var(--accent-violet-soft);"' : ''}>
+                                <td style="font-weight: 600;">${esc(lv.level)}</td>
+                                <td class="num">${esc(lv.n)}</td>
+                                <td class="num">${esc(formatNum(lv.ls_mean, 4))}</td>
+                                <td class="num">${esc(formatNum(lv.std_error, 4))}</td>
+                                <td class="num">[${esc(formatNum(lv.ci_low, 3))}, ${esc(formatNum(lv.ci_high, 3))}]</td>
+                                <td>
+                                  <span class="glass-badge ${badgeCls} mono" style="font-weight: 700; font-size: var(--text-xs);">
+                                    ${esc(grp)}
+                                  </span>
+                                </td>
+                              </tr>
+                            `;
+                          })
                           .join('')}
                       </tbody>
                     </table>
                   </div>
-                  <div class="equation-note">${esc(t('postHoc.cldNote', { alpha: ph.alpha }))}</div>
+                  <div class="equation-note">${esc(cldNoteText)}</div>
                 </div>
 
                 <div class="chart-frame">
                   <div class="chart-header">
                     <div class="chart-title-group">
-                      <h4 class="chart-title">${esc(ph.factor_name)} — ${esc(t(`postHoc.${ph.method}`))}</h4>
-                      <span class="chart-subtitle">${esc(t('postHoc.cldNote', { alpha: ph.alpha }))}</span>
+                      <h4 class="chart-title">${esc(ph.factor_name)} — ${esc(methodLabel)}</h4>
+                      <span class="chart-subtitle">${esc(cldNoteText)}</span>
                     </div>
                   </div>
                   <div class="chart-svg-host" style="flex-direction: column;" data-ph-plot-host></div>
@@ -2671,7 +2866,7 @@ export function renderAnalysis(container, ctx) {
 
               <div class="scientific-surface">
                 <div class="scientific-surface-header">
-                  <h4 class="scientific-surface-title">${esc(t('postHoc.pairwise'))}</h4>
+                  <h4 class="scientific-surface-title">${esc(pairsTitle)}</h4>
                   <button type="button" class="glass-btn glass-btn-sm" data-copy-ph-pairs>${esc(t('anova.copyTable'))}</button>
                 </div>
                 <div class="stat-table-wrap">
@@ -2688,27 +2883,40 @@ export function renderAnalysis(container, ctx) {
                       </tr>
                     </thead>
                     <tbody>
-                      ${(ph.pairs || [])
-                        .map((pr) => {
-                          const statVal = isFiniteNum(pr.q_stat) ? pr.q_stat : pr.t_stat;
-                          const statPrefix = isFiniteNum(pr.q_stat) ? 'q=' : 't=';
-                          return `
-                            <tr class="${pr.significant ? 'row-significant' : ''}">
-                              <td style="font-weight: 600;">${esc(pr.level_a)} − ${esc(pr.level_b)}</td>
-                              <td class="num">${esc(formatNum(pr.diff, 4))}</td>
-                              <td class="num">${esc(formatNum(pr.std_error, 4))}</td>
-                              <td class="num">${statPrefix}${esc(formatNum(statVal, 3))}</td>
-                              <td class="num">${esc(formatNum(pr.critical_diff, 4))}</td>
-                              <td class="num col-pval">${esc(formatP(pr.p_value))}</td>
-                              <td>
-                                <span class="glass-badge ${pr.significant ? 'badge-sig' : 'badge-ns'}">
-                                  ${esc(pr.significant ? t('anova.significant') : t('anova.notSignificant'))}
-                                </span>
-                              </td>
-                            </tr>
-                          `;
-                        })
-                        .join('')}
+                      ${
+                        pairsArr.length > 0
+                          ? pairsArr
+                              .map((pr) => {
+                                const useQ = isFiniteNum(pr.q_stat);
+                                const statVal = useQ ? pr.q_stat : pr.t_stat;
+                                const statPrefix = useQ ? 'q=' : 't=';
+                                return `
+                                  <tr class="${pr.significant ? 'row-significant' : ''}">
+                                    <td style="font-weight: 600;">
+                                      ${esc(pr.level_a)} − ${esc(pr.level_b)}${
+                                        isDunnett
+                                          ? ` <span class="glass-badge badge-violet" style="margin-left: 4px; font-size: 10px;">Control</span>`
+                                          : ''
+                                      }
+                                    </td>
+                                    <td class="num">${esc(formatNum(pr.diff, 4))}</td>
+                                    <td class="num">${esc(formatNum(pr.std_error, 4))}</td>
+                                    <td class="num">${statPrefix}${esc(formatNum(statVal, 3))}</td>
+                                    <td class="num">${esc(formatNum(pr.critical_diff, 4))}</td>
+                                    <td class="num col-pval">${esc(formatP(pr.p_value))}</td>
+                                    <td>
+                                      <span class="glass-badge ${pr.significant ? 'badge-sig' : 'badge-ns'}">
+                                        ${esc(pr.significant ? t('anova.significant') : t('anova.notSignificant'))}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                `;
+                              })
+                              .join('')
+                          : `<tr><td colspan="7" class="text-muted" style="text-align: center; padding: 12px;">${esc(
+                              biText('No comparisons available.', 'ไม่มีคู่เปรียบเทียบ')
+                            )}</td></tr>`
+                      }
                     </tbody>
                   </table>
                 </div>
@@ -2716,9 +2924,19 @@ export function renderAnalysis(container, ctx) {
             `;
 
             const plotHost = phBody.querySelector('[data-ph-plot-host]');
-            const phSvg = renderPostHocPlot(plotHost, ph, { theme: getTheme(ctx) });
+            const phSvg = renderPostHocPlot(plotHost, ph, {
+              theme: getTheme(ctx),
+              title: `${ph.factor_name} — ${methodLabel}`,
+              subtitle: cldNoteText,
+            });
             if (phSvg) attachChartToolbar(plotHost, phSvg, `${stem}_posthoc_${sanitizeStem(ph.factor_name)}`);
 
+            phBody.querySelector('[data-switch-games-howell]')?.addEventListener('click', () => {
+              ui.postHocMethod = 'GamesHowell';
+              if (methodSelectEl) methodSelectEl.value = 'GamesHowell';
+              syncControlSelector();
+              loadPostHoc();
+            });
             phBody.querySelector('[data-copy-ph-levels]')?.addEventListener('click', async () => {
               await copyTableHtml(phBody.querySelector('[data-tbl-ph-levels]'));
               ctx?.toast?.(t('anova.copied'), 'good');
@@ -2728,7 +2946,7 @@ export function renderAnalysis(container, ctx) {
               ctx?.toast?.(t('anova.copied'), 'good');
             });
           } catch (err) {
-            if (destroyed || seq !== tabReqSeq) return;
+            if (destroyed || seq !== tabReqSeq || myPhSeq !== phReqSeq) return;
             phBody.innerHTML = `
               <div class="alert-info">
                 <span class="alert-icon">ℹ</span>
@@ -2743,13 +2961,16 @@ export function renderAnalysis(container, ctx) {
 
         phPanel.querySelector('[data-ph-factor]')?.addEventListener('change', (e) => {
           ui.postHocFactorIdx = parseInt(e.target.value, 10);
+          syncControlSelector();
           loadPostHoc();
         });
-        phPanel.querySelector('[data-ph-method]')?.addEventListener('change', (e) => {
+        methodSelectEl?.addEventListener('change', (e) => {
           ui.postHocMethod = e.target.value;
+          syncControlSelector();
           loadPostHoc();
         });
 
+        syncControlSelector();
         loadPostHoc();
       }
 

@@ -8,10 +8,11 @@
 
 ## Key Capabilities / ความสามารถหลัก
 
-- **Experimental Design Creation (`Design Builder`):**
-  - **Response Surface (RSM):** Central Composite Design (CCD — Rotatable, Face-Centered, Spherical, Orthogonal Quadratic, Custom $\alpha$, Half-Fraction, 1–2 Blocks), Box-Behnken Design ($k = 3..7$ with orthogonal blocking), Historical Data
+- **Experimental Design Creation & Augmentation (`Design Builder`):**
+  - **Response Surface & Optimal (RSM):** Central Composite Design (CCD — Rotatable, Face-Centered, Spherical, Orthogonal Quadratic, Custom $\alpha$, Half-Fraction, 1–2 Blocks), Box-Behnken Design ($k = 3..7$ with orthogonal blocking), **Definitive Screening Design** ($k = 3..12$, Jones-Nachtsheim Conference-Matrix), **D-Optimal Coordinate Exchange** (mixed numeric/categoric factors, Linear / 2FI / Quadratic), Historical Data
   - **Factorial & Classical ANOVA:** $2^k$ Full Factorial, $2^{k-p}$ Minimum-Aberration Fractional Factorial (26 catalog designs $k = 3..10$ + custom generators), Plackett-Burman ($N = 12, 16, 20, 24$), General Multilevel Factorial (One-Way / Two-Way / Multi-Way ANOVA)
-  - Numeric + Categoric factors, Blocking, Center Points, Multiple Responses, and built-in **Montgomery Textbook Samples**
+  - **Augment Design (Sequential Experimentation):** Fold-Over (all factors or single factor) & Add Axial Points to CCD (with automatic Block 2 assignment, preserving Block 1 responses & Undo support)
+  - Numeric + Categoric factors, Blocking, Center Points, Multiple Responses, and built-in **Montgomery Textbook & Bioprocess DSD Samples**
 - **Pre-Experiment Design Evaluation (`Evaluation`):**
   - Degrees of Freedom breakdown (Model, Block, Residual, Lack of Fit, Pure Error)
   - Exact Alias Structure, VIF / $R_i^2$, Statistical Power ($\Delta/\sigma$, noncentral $F$), Color Map of Correlations, Fraction of Design Space (FDS) curve, and 2D/3D Standard Error of Design surfaces
@@ -20,7 +21,7 @@
   - `Transform` (9 transforms + constant $k$ + **Box-Cox Plot** with 95% CI & 1-click recommendation)
   - `Fit Summary` (Sequential Model SS, Lack of Fit Tests, Model Summary Statistics, `Suggested` / `Aliased` flags)
   - `Model` (Process Order, clickable term chips, **Half-Normal & Pareto Charts** with Lenth ME/SME, **Auto Model Reduction** Backward / Forward / Stepwise by p-value / AICc / BIC with strict **Hierarchy** enforcement)
-  - `ANOVA` (Full ANOVA table, Fit Statistics [$R^2$, Adj $R^2$, Pred $R^2$, PRESS, Adeq Precision, C.V.%], Coded Coefficients with 95% CI & VIF, Coded & Actual Equations, **Post-Hoc Tukey HSD / Fisher LSD / Bonferroni** with Compact Letter Display `a, b, c`, and bilingual EN/TH Smart Interpretation Alerts)
+  - `ANOVA` (Full ANOVA table, Fit Statistics [$R^2$, Adj $R^2$, Pred $R^2$, PRESS, Adeq Precision, C.V.%], Coded Coefficients with 95% CI & VIF, Coded & Actual Equations, **Brown-Forsythe Levene's & Bartlett's Equal Variance Tests**, **Post-Hoc Tukey HSD / Fisher LSD / Bonferroni / Dunnett's vs. Control / Games-Howell** with Compact Letter Display `a, b, c`, and bilingual EN/TH Smart Interpretation Alerts)
   - `Diagnostics` (All 9 diagnostic plots: Normal Plot, Externally Studentized Residuals vs Predicted/Run/Factor, Predicted vs Actual, Box-Cox, Cook's Distance, Leverage, DFFITS / DFBETAS)
   - `Model Graphs` (One Factor w/ CI & LSD, Interaction, Perturbation, Cube, Marching Squares **2D Contour** w/ clickable prediction flags, and **WebGL2 3D Surface** w/ floor contour projection & live Factors Tool sliders)
 - **Optimization & Post-Analysis:**
@@ -29,7 +30,7 @@
   - **Post-Analysis:** Point Prediction (Predicted Mean & Median, SE Mean/Pred, 95% CI / PI / TI) & Confirmation Run Testing (`PASS` / `FAIL` vs 95% PI on transformed scale)
 - **Data I/O & Publication Export:**
   - Native `.doex` project files (with Windows file association & `Ctrl+S`), Design-Expert `.dxpx` XML import, Excel `.xlsx` import & multi-sheet export, `.csv` / `.tsv` + direct Excel `Ctrl+V` paste & Drag-and-Drop import
-  - Native Word `.docx` & Print-Ready HTML/PDF reports (EN/TH), `Copy Table (Word / Excel)`, and clean white **SVG Vector** & **PNG 300 / 600 DPI** chart exports via native Windows Save As dialog
+  - **Publication Report Builder:** Native Word `.docx` & Print-Ready `.html`/PDF reports (EN/TH) with customizable sections, Author/Organization metadata, and **embedded high-DPI PNG charts** (Normal Plot, Residuals vs. Predicted, Box-Cox, 2D Contour), plus `Copy Table (Word / Excel)` and clean white **SVG Vector** & **PNG 300 / 600 DPI** chart exports via native Windows Save As dialog
 
 ---
 

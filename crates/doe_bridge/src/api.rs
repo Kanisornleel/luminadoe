@@ -13,21 +13,23 @@ use doe_core::types::{AnalysisConfig, DesignTable, ModelTerm, SelectionCriterion
 
 use crate::serialize::{
     analysis_config_from_json_flex, analysis_config_to_json, anova_report_to_json,
-    box_behnken_config_from_json, box_cox_result_to_json, ccd_config_from_json,
-    confirmation_result_to_json, cube_plot_data_to_json, desirability_grid_to_json,
-    design_evaluation_report_to_json, design_table_from_json_flex, design_table_to_json,
-    diagnostics_report_to_json, err_envelope, factor_defs_from_json, factor_goals_from_json,
-    factor_values_from_json, factorial_effects_report_to_json, fit_summary_to_json,
-    fractional_factorial_config_from_json, general_factorial_config_from_json,
+    augment_config_from_json, box_behnken_config_from_json, box_cox_result_to_json,
+    ccd_config_from_json, confirmation_result_to_json, cube_plot_data_to_json,
+    d_optimal_config_from_json, definitive_screening_config_from_json,
+    desirability_grid_to_json, design_evaluation_report_to_json, design_table_from_json_flex,
+    design_table_to_json, diagnostics_report_to_json, err_envelope, factor_defs_from_json,
+    factor_goals_from_json, factor_values_from_json, factorial_effects_report_to_json,
+    fit_summary_to_json, fractional_factorial_config_from_json, general_factorial_config_from_json,
     held_values_from_json, interaction_graph_to_json, model_order_from_str,
     model_reduction_result_to_json, model_term_to_json, model_terms_from_json,
     numerical_opt_result_to_json, obj, ok_envelope, one_factor_graph_to_json, opt_bool, opt_f64,
-    opt_str, opt_usize, opt_usize_vec, overlay_criteria_from_json, overlay_grid_result_to_json,
-    perturbation_graph_to_json, plackett_burman_config_from_json,
-    point_prediction_result_to_json, post_hoc_method_from_str, post_hoc_report_to_json, req_f64_vec,
-    req_field, req_str, response_defs_from_json, response_goals_from_json, run_row_from_json,
-    selection_criterion_from_str, selection_method_from_str, string_vec_json,
-    surface_grid_data_to_json, transform_spec_from_json_flex, two_level_factorial_config_from_json,
+    opt_str, opt_str_some, opt_usize, opt_usize_vec, overlay_criteria_from_json,
+    overlay_grid_result_to_json, perturbation_graph_to_json, plackett_burman_config_from_json,
+    point_prediction_result_to_json, post_hoc_method_from_str, post_hoc_report_to_json,
+    report_options_from_json, req_f64_vec, req_field, req_str, response_defs_from_json,
+    response_goals_from_json, run_row_from_json, selection_criterion_from_str,
+    selection_method_from_str, string_vec_json, surface_grid_data_to_json,
+    transform_spec_from_json_flex, two_level_factorial_config_from_json,
 };
 
 /// Universal command dispatcher matching `docs/API_CONTRACT.md` (default mode `"bridge"`).
@@ -65,6 +67,7 @@ fn dispatch_inner(cmd: &str, req: &JsonValue, mode: &str) -> DoeResult<JsonValue
         "list_samples" => handle_list_samples(),
         "load_sample" => handle_load_sample(req),
         "generate_design" => handle_generate_design(req),
+        "augment_design" => handle_augment_design(req),
         "generate_terms" => handle_generate_terms(req),
         "evaluate_design" => handle_evaluate_design(req),
         "fit_summary" => handle_fit_summary(req),
@@ -147,6 +150,13 @@ const BUILTIN_SAMPLES: &[SampleMeta] = &[
         description_th: "การออกแบบ Box-Behnken 3 ปัจจัย (อุณหภูมิ, เวลาทำปฏิกิริยา, ตัวเร่งปฏิกิริยา; 12 จุดขอบ + 3 จุดศูนย์กลาง = 15 การทดลอง) สำหรับการวิเคราะห์พื้นผิวตอบสนองแบบกำลังสอง",
         builder: samples::box_behnken_3factor,
     },
+    SampleMeta {
+        id: "dsd_bioprocess_screening",
+        title: "5-Factor Bioprocess Titer — Definitive Screening (DSD)",
+        description_en: "5-factor Definitive Screening Design (pH, Temp, Agitation, Feed Rate, Inoculum; 12 foldover + 3 center = 15 runs) measuring Titer (g/L). Demonstrates simultaneous screening of linear (A, B), interaction (AB), and quadratic (B²) effects in only 15 runs.",
+        description_th: "การออกแบบ Definitive Screening Design 5 ปัจจัย (pH, อุณหภูมิ, อัตราการกวน, อัตราการป้อน, หัวเชื้อ; 12 จุดพับ + 3 จุดศูนย์กลาง = 15 การทดลอง) วัดค่า Titer (g/L) แสดงการคัดกรองอิทธิพลเชิงเส้น (A, B) อันตรกิริยา (AB) และกำลังสอง (B²) พร้อมกันใน 15 การทดลอง",
+        builder: samples::dsd_bioprocess_screening,
+    },
 ];
 
 fn handle_list_samples() -> DoeResult<JsonValue> {
@@ -184,13 +194,13 @@ fn handle_load_sample(req: &JsonValue) -> DoeResult<JsonValue> {
     }
 
     Err(DoeError::InvalidInput(format!(
-        "Unknown sample_id '{}'. Available: montgomery_ccd_chemical, montgomery_2k_filtration, montgomery_2k_center_yield, one_way_etch_rate, box_behnken_3factor",
+        "Unknown sample_id '{}'. Available: montgomery_ccd_chemical, montgomery_2k_filtration, montgomery_2k_center_yield, one_way_etch_rate, box_behnken_3factor, dsd_bioprocess_screening",
         sample_id
     )))
 }
 
 // ============================================================================
-// 2. Design Generation & Term Generation
+// 2. Design Generation, Augmentation & Term Generation
 // ============================================================================
 
 fn handle_generate_design(req: &JsonValue) -> DoeResult<JsonValue> {
@@ -225,6 +235,14 @@ fn handle_generate_design(req: &JsonValue) -> DoeResult<JsonValue> {
             let cfg = box_behnken_config_from_json(params)?;
             designs::generate_box_behnken(&cfg)?
         }
+        "DefinitiveScreening" | "definitive_screening" | "DSD" | "dsd" => {
+            let cfg = definitive_screening_config_from_json(params)?;
+            designs::generate_definitive_screening(&cfg)?
+        }
+        "DOptimal" | "d_optimal" | "d-optimal" => {
+            let cfg = d_optimal_config_from_json(params)?;
+            designs::generate_d_optimal(&cfg)?
+        }
         "HistoricalData" | "historical_data" => {
             let ctx = "HistoricalData params";
             let name = opt_str(params, "name", "Historical Data")?;
@@ -249,6 +267,14 @@ fn handle_generate_design(req: &JsonValue) -> DoeResult<JsonValue> {
     };
 
     Ok(design_table_to_json(&table))
+}
+
+fn handle_augment_design(req: &JsonValue) -> DoeResult<JsonValue> {
+    let ctx = "augment_design";
+    let table = design_table_from_json_flex(req_field(req, "table", ctx)?)?;
+    let cfg = augment_config_from_json(req)?;
+    let augmented = designs::augment_design(&table, &cfg)?;
+    Ok(design_table_to_json(&augmented))
 }
 
 fn handle_generate_terms(req: &JsonValue) -> DoeResult<JsonValue> {
@@ -458,8 +484,15 @@ fn handle_post_hoc(req: &JsonValue) -> DoeResult<JsonValue> {
     let factor_index = opt_usize(req, "factor_index", 0)?;
     let method_str = opt_str(req, "method", "TukeyHsd")?;
     let method = post_hoc_method_from_str(&method_str)?;
+    let control_level = opt_str_some(req, "control_level")?.filter(|s| !s.trim().is_empty());
 
-    let report = anova::compute_post_hoc(&table, &config, factor_index, method)?;
+    let report = anova::compute_post_hoc_with_control(
+        &table,
+        &config,
+        factor_index,
+        method,
+        control_level.as_deref(),
+    )?;
     Ok(post_hoc_report_to_json(&report))
 }
 
@@ -876,7 +909,13 @@ fn handle_export_text(req: &JsonValue) -> DoeResult<JsonValue> {
             } else {
                 docx::ReportLanguage::En
             };
-            let html = docx::generate_html_report(&table, &reports, report_lang);
+            let report_options = report_options_from_json(req.get("report_options"))?;
+            let html = docx::generate_html_report_with_options(
+                &table,
+                &reports,
+                report_lang,
+                &report_options,
+            );
             (
                 format!("{}_report.html", stem),
                 "text/html; charset=utf-8",
@@ -961,7 +1000,13 @@ fn handle_export_binary_base64(req: &JsonValue) -> DoeResult<JsonValue> {
             } else {
                 docx::ReportLanguage::En
             };
-            let bytes = docx::generate_docx_report(&table, &reports, report_lang)?;
+            let report_options = report_options_from_json(req.get("report_options"))?;
+            let bytes = docx::generate_docx_report_with_options(
+                &table,
+                &reports,
+                report_lang,
+                &report_options,
+            )?;
             let b64 = zip::base64_encode(&bytes);
             Ok(obj(vec![
                 ("filename", JsonValue::from(format!("{}_report.docx", stem))),
@@ -1030,13 +1075,21 @@ mod tests {
 
         let list = call_ok("list_samples", &obj(vec![]));
         let arr = list.as_array().unwrap();
-        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.len(), 6);
 
         let ccd = call_ok(
             "load_sample",
             &obj(vec![("sample_id", JsonValue::from("montgomery_ccd_chemical"))]),
         );
         assert_eq!(ccd.get("rows").and_then(|v| v.as_array()).map(|a| a.len()), Some(13));
+
+        let dsd = call_ok(
+            "load_sample",
+            &obj(vec![("sample_id", JsonValue::from("dsd_bioprocess_screening"))]),
+        );
+        assert_eq!(dsd.get("kind").and_then(|v| v.as_str()), Some("DefinitiveScreening"));
+        assert_eq!(dsd.get("factors").and_then(|v| v.as_array()).map(|a| a.len()), Some(5));
+        assert_eq!(dsd.get("rows").and_then(|v| v.as_array()).map(|a| a.len()), Some(15));
     }
 
     #[test]
@@ -1617,5 +1670,472 @@ mod tests {
         // Unknown command returns structured error envelope
         let err = call_err("nonexistent_cmd", &obj(vec![]));
         assert!(err.contains("Unknown command"));
+    }
+
+    #[test]
+    fn v020_generate_dsd_and_d_optimal() {
+        let factors_4 = JsonValue::Array(vec![
+            obj(vec![
+                ("id", JsonValue::from("A")),
+                ("name", JsonValue::from("pH")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(6.0)),
+                ("high", JsonValue::from(8.0)),
+            ]),
+            obj(vec![
+                ("id", JsonValue::from("B")),
+                ("name", JsonValue::from("Temp")),
+                ("units", JsonValue::from("C")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(30.0)),
+                ("high", JsonValue::from(40.0)),
+            ]),
+            obj(vec![
+                ("id", JsonValue::from("C")),
+                ("name", JsonValue::from("RPM")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(150.0)),
+                ("high", JsonValue::from(350.0)),
+            ]),
+            obj(vec![
+                ("id", JsonValue::from("D")),
+                ("name", JsonValue::from("Feed")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(2.0)),
+                ("high", JsonValue::from(10.0)),
+            ]),
+        ]);
+        let responses = JsonValue::Array(vec![obj(vec![
+            ("id", JsonValue::from("R1")),
+            ("name", JsonValue::from("Titer")),
+            ("units", JsonValue::from("g/L")),
+        ])]);
+
+        // DefinitiveScreening (4 factors -> 2*4 + 1 + 2 extra = 11 runs)
+        let dsd = call_ok(
+            "generate_design",
+            &obj(vec![
+                ("kind", JsonValue::from("DefinitiveScreening")),
+                (
+                    "params",
+                    obj(vec![
+                        ("name", JsonValue::from("DSD 4F")),
+                        ("factors", factors_4.clone()),
+                        ("responses", responses.clone()),
+                        ("extra_center_points", JsonValue::from(2usize)),
+                        ("blocks", JsonValue::from(1usize)),
+                        ("randomize", JsonValue::Bool(true)),
+                        ("seed", JsonValue::from(123u64)),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            dsd.get("kind").and_then(|v| v.as_str()),
+            Some("DefinitiveScreening")
+        );
+        assert_eq!(
+            dsd.get("rows").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(11)
+        );
+
+        // Alias "DSD" with defaults
+        let dsd_alias = call_ok(
+            "generate_design",
+            &obj(vec![
+                ("kind", JsonValue::from("DSD")),
+                (
+                    "params",
+                    obj(vec![
+                        ("factors", factors_4.clone()),
+                        ("responses", responses.clone()),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            dsd_alias
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(9)
+        );
+
+        // DOptimal (4 factors Quadratic -> p=15, num_runs=20)
+        let dopt = call_ok(
+            "generate_design",
+            &obj(vec![
+                ("kind", JsonValue::from("DOptimal")),
+                (
+                    "params",
+                    obj(vec![
+                        ("name", JsonValue::from("D-Opt 4F Quad")),
+                        ("factors", factors_4.clone()),
+                        ("responses", responses.clone()),
+                        ("model_order", JsonValue::from("Quadratic")),
+                        ("num_runs", JsonValue::from(20usize)),
+                        ("center_points", JsonValue::from(2usize)),
+                        ("num_starts", JsonValue::from(8usize)),
+                        ("randomize", JsonValue::Bool(true)),
+                        ("seed", JsonValue::from(77u64)),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(dopt.get("kind").and_then(|v| v.as_str()), Some("DOptimal"));
+        assert_eq!(
+            dopt.get("rows").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(20)
+        );
+
+        // Alias "d_optimal" with default num_runs = p + 5
+        let dopt_alias = call_ok(
+            "generate_design",
+            &obj(vec![
+                ("kind", JsonValue::from("d_optimal")),
+                (
+                    "params",
+                    obj(vec![
+                        ("factors", factors_4),
+                        ("responses", responses),
+                        ("model_order", JsonValue::from("Linear")),
+                        ("num_starts", JsonValue::from(4usize)),
+                        ("seed", JsonValue::Null),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            dopt_alias
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(10) // p = 5, default num_runs = p + 5 = 10
+        );
+    }
+
+    #[test]
+    fn v020_augment_design_modes() {
+        // 1. FoldOverAll on 2^(4-1) fractional factorial (8 runs -> 16 runs)
+        let factors_4 = JsonValue::Array(vec![
+            obj(vec![
+                ("id", JsonValue::from("A")),
+                ("name", JsonValue::from("A")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(-1.0)),
+                ("high", JsonValue::from(1.0)),
+            ]),
+            obj(vec![
+                ("id", JsonValue::from("B")),
+                ("name", JsonValue::from("B")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(-1.0)),
+                ("high", JsonValue::from(1.0)),
+            ]),
+            obj(vec![
+                ("id", JsonValue::from("C")),
+                ("name", JsonValue::from("C")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(-1.0)),
+                ("high", JsonValue::from(1.0)),
+            ]),
+            obj(vec![
+                ("id", JsonValue::from("D")),
+                ("name", JsonValue::from("D")),
+                ("type", JsonValue::from("Numeric")),
+                ("low", JsonValue::from(-1.0)),
+                ("high", JsonValue::from(1.0)),
+            ]),
+        ]);
+        let ff = call_ok(
+            "generate_design",
+            &obj(vec![
+                ("kind", JsonValue::from("FractionalFactorial")),
+                (
+                    "params",
+                    obj(vec![
+                        ("factors", factors_4),
+                        ("fraction_p", JsonValue::from(1usize)),
+                    ]),
+                ),
+            ]),
+        );
+        let folded = call_ok(
+            "augment_design",
+            &obj(vec![
+                ("table", ff.clone()),
+                ("mode", JsonValue::from("FoldOverAll")),
+                ("randomize_new_runs", JsonValue::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            folded
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(16)
+        );
+
+        // 2. FoldOverSingle (snake_case alias)
+        let folded_single = call_ok(
+            "augment_design",
+            &obj(vec![
+                ("table", ff),
+                ("mode", JsonValue::from("fold_over_single")),
+                ("factor_index", JsonValue::from(0usize)),
+                ("randomize_new_runs", JsonValue::Bool(true)),
+                ("seed", JsonValue::from(99u64)),
+            ]),
+        );
+        assert_eq!(
+            folded_single
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(16)
+        );
+
+        // 3. AddAxialToCcd on montgomery_2k_center_yield (9 runs + 4 axial + 2 center = 15 runs)
+        let cur = call_ok(
+            "load_sample",
+            &obj(vec![(
+                "sample_id",
+                JsonValue::from("montgomery_2k_center_yield"),
+            )]),
+        );
+        let ccd_aug = call_ok(
+            "augment_design",
+            &obj(vec![
+                ("table", cur.clone()),
+                ("mode", JsonValue::from("AddAxialToCcd")),
+                ("alpha_mode", JsonValue::from("Custom")),
+                ("alpha_value", JsonValue::from(1.41421356)),
+                ("center_points", JsonValue::from(2usize)),
+                ("randomize_new_runs", JsonValue::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            ccd_aug.get("kind").and_then(|v| v.as_str()),
+            Some("CentralComposite")
+        );
+        assert_eq!(
+            ccd_aug
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(15)
+        );
+
+        // 4. AddCenterPoints & ReplicateRuns (snake_case aliases)
+        let centers_aug = call_ok(
+            "augment_design",
+            &obj(vec![
+                ("table", cur.clone()),
+                ("mode", JsonValue::from("add_center_points")),
+                ("count", JsonValue::from(3usize)),
+                ("new_block", JsonValue::Bool(true)),
+            ]),
+        );
+        assert_eq!(
+            centers_aug
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(12)
+        );
+
+        let rep_aug = call_ok(
+            "augment_design",
+            &obj(vec![
+                ("table", cur),
+                ("mode", JsonValue::from("replicate_runs")),
+                ("copies", JsonValue::from(1usize)),
+                ("new_block", JsonValue::Bool(true)),
+            ]),
+        );
+        assert_eq!(
+            rep_aug
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(18)
+        );
+    }
+
+    #[test]
+    fn v020_post_hoc_dunnett_games_howell_and_variance_test() {
+        let etch = call_ok(
+            "load_sample",
+            &obj(vec![("sample_id", JsonValue::from("one_way_etch_rate"))]),
+        );
+        let cfg_1way = obj(vec![
+            ("response_index", JsonValue::from(0usize)),
+            (
+                "terms",
+                JsonValue::Array(vec![JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::from(0usize),
+                    JsonValue::from(1usize),
+                ])])]),
+            ),
+        ]);
+
+        // Dunnett with explicit control_level
+        let dunnett = call_ok(
+            "post_hoc",
+            &obj(vec![
+                ("table", etch.clone()),
+                ("config", cfg_1way.clone()),
+                ("factor_index", JsonValue::from(0usize)),
+                ("method", JsonValue::from("Dunnett")),
+                ("control_level", JsonValue::from("160")),
+            ]),
+        );
+        assert_eq!(dunnett.get("method").and_then(|v| v.as_str()), Some("Dunnett"));
+        assert_eq!(
+            dunnett.get("control_level").and_then(|v| v.as_str()),
+            Some("160")
+        );
+        assert_eq!(
+            dunnett
+                .get("pairs")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(3)
+        );
+        let vt = dunnett
+            .get("variance_test")
+            .and_then(|v| v.as_object())
+            .expect("variance_test should be present");
+        assert!(vt.iter().any(|(k, v)| k == "num_groups" && v.as_usize() == Some(4)));
+        assert!(vt
+            .iter()
+            .any(|(k, v)| k == "equal_variances_assumed" && v.as_bool() == Some(true)));
+        assert!(vt
+            .iter()
+            .any(|(k, v)| k == "levene_bf_p" && v.as_f64().is_some()));
+        assert!(vt
+            .iter()
+            .any(|(k, v)| k == "bartlett_p" && v.as_f64().is_some()));
+        assert!(vt
+            .iter()
+            .any(|(k, v)| k == "message_en" && !v.as_str().unwrap_or("").is_empty()));
+        assert!(vt
+            .iter()
+            .any(|(k, v)| k == "message_th" && !v.as_str().unwrap_or("").is_empty()));
+
+        // GamesHowell (snake_case alias) with empty control_level -> treated as None
+        let gh = call_ok(
+            "post_hoc",
+            &obj(vec![
+                ("table", etch),
+                ("config", cfg_1way),
+                ("factor_index", JsonValue::from(0usize)),
+                ("method", JsonValue::from("games_howell")),
+                ("control_level", JsonValue::from("")),
+            ]),
+        );
+        assert_eq!(
+            gh.get("method").and_then(|v| v.as_str()),
+            Some("GamesHowell")
+        );
+        assert_eq!(
+            gh.get("pairs").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(6)
+        );
+        assert!(gh.get("control_level").map(|v| v.is_null()).unwrap_or(false));
+        assert!(gh.get("variance_test").and_then(|v| v.as_object()).is_some());
+    }
+
+    #[test]
+    fn v020_report_options_with_embedded_png_charts() {
+        // Minimal valid 1x1 PNG (signature + IHDR + IDAT + IEND)
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+        let table = call_ok(
+            "load_sample",
+            &obj(vec![(
+                "sample_id",
+                JsonValue::from("montgomery_ccd_chemical"),
+            )]),
+        );
+        let terms_out = call_ok(
+            "generate_terms",
+            &obj(vec![
+                ("table", table.clone()),
+                ("order", JsonValue::from("Quadratic")),
+            ]),
+        );
+        let cfg = obj(vec![
+            ("response_index", JsonValue::from(0usize)),
+            ("terms", terms_out.get("terms").unwrap().clone()),
+        ]);
+
+        let report_options = obj(vec![
+            ("author", JsonValue::from("Dr. Ada Lovelace")),
+            ("organization", JsonValue::from("LuminaDOE Lab")),
+            ("include_summary", JsonValue::Bool(true)),
+            ("include_run_table", JsonValue::Bool(false)),
+            ("include_anova", JsonValue::Bool(true)),
+            ("include_equations", JsonValue::Bool(true)),
+            ("include_alerts", JsonValue::Bool(true)),
+            ("include_charts", JsonValue::Bool(true)),
+            (
+                "charts",
+                JsonValue::Array(vec![
+                    obj(vec![
+                        ("title", JsonValue::from("Response Surface Contour")),
+                        ("caption", JsonValue::from("Figure 1: Yield contour")),
+                        (
+                            "png_base64",
+                            JsonValue::from(format!("data:image/png;base64,{}", TINY_PNG_B64)),
+                        ),
+                    ]),
+                    obj(vec![
+                        ("title", JsonValue::from("Residuals Plot")),
+                        ("caption", JsonValue::from("Figure 2: Normal plot")),
+                        ("png_base64", JsonValue::from(TINY_PNG_B64)),
+                    ]),
+                ]),
+            ),
+        ]);
+
+        // HTML report with report_options + charts
+        let html_out = call_ok(
+            "export_text",
+            &obj(vec![
+                ("format", JsonValue::from("html_report")),
+                ("table", table.clone()),
+                ("analyses", JsonValue::Array(vec![cfg.clone()])),
+                ("lang", JsonValue::from("en")),
+                ("report_options", report_options.clone()),
+            ]),
+        );
+        let html = html_out.get("content").and_then(|v| v.as_str()).unwrap();
+        assert!(html.contains("Dr. Ada Lovelace"));
+        assert!(html.contains("LuminaDOE Lab"));
+        assert!(html.contains("Response Surface Contour"));
+        assert!(html.contains("data:image/png;base64,"));
+
+        // DOCX report with report_options + charts
+        let docx_out = call_ok(
+            "export_binary_base64",
+            &obj(vec![
+                ("format", JsonValue::from("docx")),
+                ("table", table),
+                ("analyses", JsonValue::Array(vec![cfg])),
+                ("lang", JsonValue::from("en")),
+                ("report_options", report_options),
+            ]),
+        );
+        let docx_b64 = docx_out.get("base64").and_then(|v| v.as_str()).unwrap();
+        let docx_bytes = zip::base64_decode(docx_b64).unwrap();
+        assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+        let archive = zip::ZipReader::from_bytes(&docx_bytes).expect("valid DOCX zip archive");
+        assert!(archive.contains("word/media/image1.png"));
+        assert!(archive.contains("word/media/image2.png"));
+        let doc_xml = archive.read_file_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("Dr. Ada Lovelace"));
+        assert!(doc_xml.contains("LuminaDOE Lab"));
+        assert!(doc_xml.contains("Response Surface Contour"));
     }
 }

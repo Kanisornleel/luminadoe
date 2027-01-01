@@ -155,6 +155,15 @@ function detectSuggestedDefaultOrder(table) {
   if (kind === 'CentralComposite' || kind === 'BoxBehnken') {
     return numCount > 0 ? 'Quadratic' : '2FI';
   }
+  if (kind === 'DefinitiveScreening' || kind === 'DOptimal') {
+    const nQuad = 1 + k + (k * (k - 1)) / 2 + numCount;
+    if (numCount > 0 && activeRuns >= nQuad) return 'Quadratic';
+    if (kind === 'DOptimal') {
+      const n2fi = 1 + k + (k * (k - 1)) / 2;
+      if (k >= 2 && activeRuns >= n2fi) return '2FI';
+    }
+    return 'Linear';
+  }
   if (kind === 'PlackettBurman') {
     return 'Linear';
   }
@@ -1000,6 +1009,919 @@ async function handleExport(format) {
   }
 }
 
+/* ==========================================================================
+   Publication Report Builder & Offscreen High-DPI Chart Rasterizer (v0.2.0)
+   ========================================================================== */
+
+const REPORT_META_STORAGE_KEY = 'luminadoe.reportMeta.v1';
+
+function readReportMeta() {
+  try {
+    const raw = window.localStorage?.getItem(REPORT_META_STORAGE_KEY);
+    if (!raw) return { author: '', organization: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      author: typeof parsed?.author === 'string' ? parsed.author : '',
+      organization: typeof parsed?.organization === 'string' ? parsed.organization : '',
+    };
+  } catch {
+    return { author: '', organization: '' };
+  }
+}
+
+function writeReportMeta(author, organization) {
+  try {
+    window.localStorage?.setItem(
+      REPORT_META_STORAGE_KEY,
+      JSON.stringify({
+        author: String(author || '').trim(),
+        organization: String(organization || '').trim(),
+      })
+    );
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
+
+function pickReportResidual(row, useExternal) {
+  if (useExternal && Number.isFinite(row?.externally_studentized)) {
+    return row.externally_studentized;
+  }
+  if (Number.isFinite(row?.internally_studentized)) {
+    return row.internally_studentized;
+  }
+  return row?.residual;
+}
+
+/**
+ * Rasterizes an SVG element onto a crisp solid-white `#ffffff` offscreen canvas
+ * at `scale`× resolution and returns a `data:image/png;base64,...` Data URL.
+ */
+async function svgElementToPngBase64(svgEl, scale = 2) {
+  if (!svgEl) return null;
+
+  const clone = svgEl.cloneNode(true);
+  let vbX = 0;
+  let vbY = 0;
+  let width = Number(clone.getAttribute('data-svg2d-width')) || Number(clone.getAttribute('width')) || 720;
+  let height = Number(clone.getAttribute('data-svg2d-height')) || Number(clone.getAttribute('height')) || 480;
+
+  const vbAttr = clone.getAttribute('viewBox');
+  if (vbAttr) {
+    const parts = vbAttr.trim().split(/[\s,]+/).map(Number);
+    if (parts.length === 4 && parts.every((v) => Number.isFinite(v))) {
+      [vbX, vbY, width, height] = parts;
+    }
+  }
+  if (!Number.isFinite(width) || width <= 0) width = 720;
+  if (!Number.isFinite(height) || height <= 0) height = 480;
+
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+  clone.setAttribute('width', String(width));
+  clone.setAttribute('height', String(height));
+  clone.setAttribute('viewBox', `${vbX} ${vbY} ${width} ${height}`);
+  clone.removeAttribute('style');
+  clone.removeAttribute('data-svg2d-theme');
+
+  clone.querySelectorAll('[data-export-ignore="true"]').forEach((n) => n.remove());
+  clone.querySelectorAll('[data-pub-fill],[data-pub-stroke],[data-pub-opacity]').forEach((node) => {
+    const pf = node.getAttribute('data-pub-fill');
+    const ps = node.getAttribute('data-pub-stroke');
+    const po = node.getAttribute('data-pub-opacity');
+    if (pf !== null) node.setAttribute('fill', pf);
+    if (ps !== null) node.setAttribute('stroke', ps);
+    if (po !== null) node.setAttribute('opacity', po);
+    node.removeAttribute('data-pub-fill');
+    node.removeAttribute('data-pub-stroke');
+    node.removeAttribute('data-pub-opacity');
+  });
+
+  const existingBg = clone.querySelector('[data-svg2d-bg="true"]');
+  if (existingBg) {
+    existingBg.setAttribute('fill', '#ffffff');
+    existingBg.setAttribute('x', String(vbX));
+    existingBg.setAttribute('y', String(vbY));
+    existingBg.setAttribute('width', String(width));
+    existingBg.setAttribute('height', String(height));
+    existingBg.setAttribute('rx', '0');
+  } else {
+    const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    bg.setAttribute('x', String(vbX));
+    bg.setAttribute('y', String(vbY));
+    bg.setAttribute('width', String(width));
+    bg.setAttribute('height', String(height));
+    bg.setAttribute('fill', '#ffffff');
+    const styleRef = clone.querySelector('style');
+    if (styleRef?.nextSibling) clone.insertBefore(bg, styleRef.nextSibling);
+    else clone.insertBefore(bg, clone.firstChild);
+  }
+
+  let svgString = new XMLSerializer().serializeToString(clone);
+  if (!svgString.startsWith('<?xml')) {
+    svgString = `<?xml version="1.0" encoding="UTF-8"?>\n${svgString}`;
+  }
+
+  const img = await new Promise((resolve, reject) => {
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    image.onload = () => resolve(image);
+    image.onerror = () => {
+      if (typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+        const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        const retryImg = new Image();
+        retryImg.onload = () => {
+          URL.revokeObjectURL(blobUrl);
+          resolve(retryImg);
+        };
+        retryImg.onerror = (err) => {
+          URL.revokeObjectURL(blobUrl);
+          reject(err || new Error('Failed to load SVG into image for PNG rasterization'));
+        };
+        retryImg.src = blobUrl;
+      } else {
+        reject(new Error('Failed to load SVG into image for PNG rasterization'));
+      }
+    };
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgString)}`;
+  });
+
+  const safeScale = Math.max(1, Number(scale) || 2);
+  const outW = Math.max(1, Math.round(width * safeScale));
+  const outH = Math.max(1, Math.round(height * safeScale));
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, outW, outH);
+    const dataUrl = canvas.toDataURL('image/png');
+    return dataUrl && dataUrl.startsWith('data:image/png;base64,') && dataUrl.length > 100
+      ? dataUrl
+      : null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+function countValidResponseMeasurements(table, respIdx) {
+  let count = 0;
+  for (const row of table?.rows || []) {
+    if (row.ignored) continue;
+    const val = row.responses?.[respIdx];
+    if (val !== null && val !== undefined && Number.isFinite(Number(val))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Offscreen high-DPI (2x) publication chart rasterizer for Word (.docx) & HTML reports.
+ * Dynamically imports `./charts/svg2d.js` on demand so Cold Boot stays fast.
+ */
+async function captureReportCharts({
+  table,
+  analyses,
+  responseIndices,
+  chartSelection,
+  reportLang = 'en',
+  onProgress = null,
+}) {
+  const wantNormal = Boolean(chartSelection?.normal);
+  const wantResPred = Boolean(chartSelection?.resPred);
+  const wantBoxCox = Boolean(chartSelection?.boxCox);
+  const wantContour = Boolean(chartSelection?.contour);
+
+  if (!table || (!wantNormal && !wantResPred && !wantBoxCox && !wantContour)) {
+    return [];
+  }
+
+  const responses = table.responses || [];
+  const validIndices = (Array.isArray(responseIndices) ? responseIndices : [])
+    .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < responses.length)
+    .filter((idx) => countValidResponseMeasurements(table, idx) >= 2);
+
+  if (validIndices.length === 0) return [];
+
+  const factors = table.factors || [];
+  const numericIndices = factors
+    .map((f, idx) => (isNumericFactor(f) ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const canContour = wantContour && numericIndices.length >= 2;
+  let contourX = numericIndices[0] ?? 0;
+  let contourY = numericIndices[1] ?? 1;
+  if (canContour) {
+    if (Number.isInteger(state.activeAxes?.x) && numericIndices.includes(state.activeAxes.x)) {
+      contourX = state.activeAxes.x;
+    }
+    if (
+      Number.isInteger(state.activeAxes?.y) &&
+      numericIndices.includes(state.activeAxes.y) &&
+      state.activeAxes.y !== contourX
+    ) {
+      contourY = state.activeAxes.y;
+    } else {
+      contourY = numericIndices.find((idx) => idx !== contourX) ?? numericIndices[1];
+    }
+  }
+
+  const perRespPlanned =
+    (wantNormal ? 1 : 0) + (wantResPred ? 1 : 0) + (wantBoxCox ? 1 : 0) + (canContour ? 1 : 0);
+  const totalPlanned = Math.max(1, validIndices.length * perRespPlanned);
+  let stepDone = 0;
+
+  // Dynamic import so Cold Boot bundle stays fast & untouched
+  const svg2d = await import('./charts/svg2d.js');
+  const isTh = reportLang === 'th';
+  const heldValues = reconcileHeldValues(table, state.heldValues);
+  const captured = [];
+
+  const host = document.createElement('div');
+  host.setAttribute('aria-hidden', 'true');
+  host.style.cssText =
+    'position:fixed;left:-9999px;top:0;width:720px;height:480px;overflow:hidden;pointer-events:none;opacity:0;';
+  document.body.appendChild(host);
+
+  try {
+    for (const rIdx of validIndices) {
+      const respDef = responses[rIdx];
+      const respName = respDef?.name || respDef?.id || `R${rIdx + 1}`;
+      const respLabel = respDef?.id ? `${respDef.id}: ${respName}` : respName;
+      const cfg =
+        (analyses || []).find((a) => a && Number(a.response_index) === rIdx) ||
+        getAnalysisConfig(rIdx);
+      if (!cfg) continue;
+
+      let diag = null;
+      if (wantNormal || wantResPred || wantBoxCox) {
+        try {
+          diag = await api.computeDiagnostics({ table, config: cfg });
+        } catch (err) {
+          console.warn(`[report-builder] computeDiagnostics skipped for ${respLabel}:`, err);
+        }
+      }
+
+      const rows = Array.isArray(diag?.rows) ? diag.rows : [];
+      const useExt = Boolean(diag?.normal_plot_uses_external);
+      const resAxisLabel = useExt
+        ? 'Externally Studentized Residuals'
+        : 'Internally Studentized Residuals';
+
+      // 1. Normal Probability Plot
+      if (wantNormal) {
+        stepDone += 1;
+        onProgress?.({
+          done: stepDone,
+          total: totalPlanned,
+          label: isTh ? `กราฟ Normal Plot (${respLabel})` : `Normal Plot (${respLabel})`,
+        });
+        try {
+          const outlierByRun = new Map(
+            rows.map((r) => [`${r.std_order}:${r.run_order}`, Boolean(r.is_outlier_t)])
+          );
+          const pts = (diag?.normal_plot || []).map((p) => ({
+            ...p,
+            is_outlier_t: outlierByRun.get(`${p.std_order}:${p.run_order}`) || false,
+          }));
+          if (pts.length > 0) {
+            host.innerHTML = '';
+            const title = isTh
+              ? `กราฟความน่าจะเป็นปกติของเศษเหลือ — ${respLabel}`
+              : `Normal Probability Plot of Residuals — ${respLabel}`;
+            const svg = svg2d.renderNormalPlot(
+              host,
+              {
+                points: pts,
+                title,
+                subtitle: resAxisLabel,
+                xLabel: resAxisLabel,
+              },
+              { theme: 'light', width: 720, height: 460 }
+            );
+            const png = await svgElementToPngBase64(svg, 2);
+            if (png) {
+              captured.push({
+                title,
+                caption: isTh
+                  ? `กราฟความน่าจะเป็นปกติของเศษเหลือ (${resAxisLabel}) สำหรับผลตอบสนอง ${respLabel}`
+                  : `Normal probability plot of ${resAxisLabel.toLowerCase()} for response ${respLabel}.`,
+                png_base64: png,
+              });
+            }
+          }
+        } catch (err) {
+          console.warn(`[report-builder] Normal Plot capture failed for ${respLabel}:`, err);
+        }
+      }
+
+      // 2. Residuals vs. Predicted
+      if (wantResPred) {
+        stepDone += 1;
+        onProgress?.({
+          done: stepDone,
+          total: totalPlanned,
+          label: isTh ? `กราฟ Residuals vs. Predicted (${respLabel})` : `Residuals vs. Predicted (${respLabel})`,
+        });
+        try {
+          const pts = rows
+            .map((r) => ({
+              x: r.predicted_transformed,
+              y: pickReportResidual(r, useExt),
+              run: r.run_order,
+              std: r.std_order,
+              isOutlier: Boolean(r.is_outlier_t),
+            }))
+            .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+
+          if (pts.length > 0) {
+            const th = diag?.thresholds || {};
+            const tLines = [
+              { value: 0, label: '', color: '#64748b', dashed: false, width: 1.1, isLimit: false },
+            ];
+            if (Number.isFinite(th.t_limit_95)) {
+              tLines.push({ value: th.t_limit_95, label: '+95%', color: '#d97706', dashed: true, isLimit: false });
+              tLines.push({ value: -th.t_limit_95, label: '−95%', color: '#d97706', dashed: true, isLimit: false });
+            }
+            if (Number.isFinite(th.t_limit_bonferroni)) {
+              tLines.push({ value: th.t_limit_bonferroni, label: '+Bonf', color: '#dc2626', dashed: false, isLimit: true });
+              tLines.push({ value: -th.t_limit_bonferroni, label: '−Bonf', color: '#dc2626', dashed: false, isLimit: true });
+            }
+
+            host.innerHTML = '';
+            const title = isTh
+              ? `กราฟเศษเหลือเทียบค่าทำนาย — ${respLabel}`
+              : `Residuals vs. Predicted — ${respLabel}`;
+            const svg = svg2d.renderScatterDiagnostic(
+              host,
+              {
+                points: pts,
+                title,
+                subtitle: respLabel,
+                xLabel: 'Predicted',
+                yLabel: resAxisLabel,
+                hLines: tLines,
+                colorByRun: true,
+              },
+              { theme: 'light', width: 720, height: 460 }
+            );
+            const png = await svgElementToPngBase64(svg, 2);
+            if (png) {
+              captured.push({
+                title,
+                caption: isTh
+                  ? `กราฟตรวจสอบความคงที่ของความแปรปรวน (${resAxisLabel} เทียบค่าทำนาย) สำหรับ ${respLabel}`
+                  : `Homoscedasticity check (${resAxisLabel.toLowerCase()} vs. predicted values) for ${respLabel}.`,
+                png_base64: png,
+              });
+            }
+          }
+        } catch (err) {
+          console.warn(`[report-builder] Residuals vs. Predicted capture failed for ${respLabel}:`, err);
+        }
+      }
+
+      // 3. Box-Cox Power Transform
+      if (wantBoxCox) {
+        stepDone += 1;
+        onProgress?.({
+          done: stepDone,
+          total: totalPlanned,
+          label: isTh ? `กราฟ Box-Cox (${respLabel})` : `Box-Cox Plot (${respLabel})`,
+        });
+        try {
+          const bc = diag?.box_cox;
+          const validBcPts =
+            bc && Array.isArray(bc.lambdas) && Array.isArray(bc.ln_residuals)
+              ? bc.lambdas.filter((l, i) => Number.isFinite(l) && Number.isFinite(bc.ln_residuals[i])).length
+              : 0;
+          if (validBcPts >= 2) {
+            host.innerHTML = '';
+            const title = isTh
+              ? `กราฟการแปลงกำลัง Box-Cox — ${respLabel}`
+              : `Box-Cox Plot for Power Transforms — ${respLabel}`;
+            const svg = svg2d.renderBoxCoxPlot(host, bc, {
+              theme: 'light',
+              width: 720,
+              height: 460,
+              title,
+            });
+            const png = await svgElementToPngBase64(svg, 2);
+            if (png) {
+              const bestLamStr = Number.isFinite(bc.best_lambda) ? bc.best_lambda.toFixed(2) : '—';
+              captured.push({
+                title,
+                caption: isTh
+                  ? `กราฟ Box-Cox Power Transform สำหรับ ${respLabel} (ค่า λ เหมาะสุด ≈ ${bestLamStr})`
+                  : `Box-Cox power transform profile for ${respLabel} (best λ ≈ ${bestLamStr}).`,
+                png_base64: png,
+              });
+            }
+          }
+        } catch (err) {
+          console.warn(`[report-builder] Box-Cox capture failed for ${respLabel}:`, err);
+        }
+      }
+
+      // 4. 2D Response Contour
+      if (canContour) {
+        stepDone += 1;
+        onProgress?.({
+          done: stepDone,
+          total: totalPlanned,
+          label: isTh ? `กราฟ 2D Contour (${respLabel})` : `2D Contour (${respLabel})`,
+        });
+        try {
+          const surf = await api.modelGraphs({
+            table,
+            config: cfg,
+            graph_type: 'Surface',
+            factor_x: contourX,
+            factor_y: contourY,
+            held_values: heldValues,
+            resolution: 41,
+            alpha: cfg.alpha ?? 0.05,
+          });
+          if (
+            Array.isArray(surf?.x_values) &&
+            surf.x_values.length >= 2 &&
+            Array.isArray(surf?.y_values) &&
+            surf.y_values.length >= 2 &&
+            Array.isArray(surf?.z_grid) &&
+            surf.z_grid.length >= 2
+          ) {
+            const fxId = surf.factor_x_id || factors[contourX]?.id || 'A';
+            const fxName = surf.factor_x_name || factors[contourX]?.name || 'Factor X';
+            const fyId = surf.factor_y_id || factors[contourY]?.id || 'B';
+            const fyName = surf.factor_y_name || factors[contourY]?.name || 'Factor Y';
+            const axisSub = `${fxId}: ${fxName} × ${fyId}: ${fyName}`;
+
+            host.innerHTML = '';
+            const title = isTh
+              ? `กราฟเส้นชั้นความสูง 2 มิติ — ${respLabel}`
+              : `2D Response Contour — ${respLabel}`;
+            const svg = svg2d.renderContourPlot(host, surf, {
+              theme: 'light',
+              colormap: 'design-expert',
+              width: 720,
+              height: 480,
+              title,
+              subtitle: axisSub,
+            });
+            const png = await svgElementToPngBase64(svg, 2);
+            if (png) {
+              captured.push({
+                title,
+                caption: isTh
+                  ? `กราฟเส้นชั้นความสูง 2 มิติของ ${respLabel} เทียบปัจจัย ${axisSub}`
+                  : `2D response surface contour plot of ${respLabel} over ${axisSub}.`,
+                png_base64: png,
+              });
+            }
+          }
+        } catch (err) {
+          console.warn(`[report-builder] 2D Contour capture failed for ${respLabel}:`, err);
+        }
+      }
+    }
+  } finally {
+    host.remove();
+  }
+
+  return captured;
+}
+
+function openReportBuilderModal() {
+  if (!state.design) {
+    toast(t('app.noDesign'), 'warn');
+    return;
+  }
+  closePopover();
+
+  const isTh = state.lang === 'th';
+  const design = state.design;
+  const responses = design.responses || [];
+  const activeIdx = Math.max(0, Math.min(Math.max(0, responses.length - 1), Number(state.activeResponseIdx) || 0));
+  const activeResp = responses[activeIdx];
+  const activeRespLabel = activeResp
+    ? `${activeResp.id || `R${activeIdx + 1}`}: ${activeResp.name || ''}`
+    : isTh
+      ? 'ไม่มีผลตอบสนอง'
+      : 'No response';
+  const numericFactorCount = (design.factors || []).filter(isNumericFactor).length;
+  const hasContourSupport = numericFactorCount >= 2;
+  const savedMeta = readReportMeta();
+
+  let selectedFormat = 'docx';
+  let selectedReportLang = state.lang === 'th' ? 'th' : 'en';
+  let selectedScope = 'active'; // 'active' | 'all'
+
+  const bodyEl = document.createElement('div');
+  bodyEl.id = 'report-builder-modal';
+  bodyEl.className = 'flex-col gap-3';
+
+  bodyEl.innerHTML = `
+    <div class="alert-info" style="margin:0;">
+      <span class="alert-icon">📘</span>
+      <div class="alert-content">
+        <div class="alert-title">${escapeHtml(
+          isTh
+            ? 'สร้างรายงานวิจัยมาตรฐานพร้อมรูปกราฟความละเอียดสูง (High-DPI PNG)'
+            : 'Publication-Grade DOE Report with Embedded High-DPI Charts'
+        )}</div>
+        <div class="alert-body">${escapeHtml(
+          isTh
+            ? 'ระบบจะเรนเดอร์กราฟวินิจฉัยและเส้นชั้นความสูงบนพื้นหลังสีขาวสะอาด (2× Retina PNG) และฝังลงในไฟล์ Word (.docx) หรือ HTML พร้อมพิมพ์โดยอัตโนมัติ'
+            : 'Automatically rasterizes clean white-background (2× high-DPI PNG) diagnostic & contour charts and embeds them directly into Microsoft Word (.docx) or print-ready HTML.'
+        )}</div>
+      </div>
+    </div>
+
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+      <div class="form-field">
+        <label class="form-label">${escapeHtml(isTh ? 'รูปแบบไฟล์รายงาน' : 'Output Format')}</label>
+        <div class="glass-segmented" id="rb-format-seg" role="group" aria-label="Output Format">
+          <button type="button" class="glass-segmented-btn active" data-rb-format="docx">Word (.docx)</button>
+          <button type="button" class="glass-segmented-btn" data-rb-format="html_report">Print / PDF (.html)</button>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label class="form-label">${escapeHtml(isTh ? 'ภาษาในรายงาน' : 'Report Language')}</label>
+        <div class="glass-segmented" id="rb-lang-seg" role="group" aria-label="Report Language">
+          <button type="button" class="glass-segmented-btn ${selectedReportLang === 'en' ? 'active' : ''}" data-rb-lang="en">English (EN)</button>
+          <button type="button" class="glass-segmented-btn ${selectedReportLang === 'th' ? 'active' : ''}" data-rb-lang="th">ภาษาไทย (TH)</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;">
+      <div class="form-field">
+        <label class="form-label" for="rb-author">${escapeHtml(isTh ? 'ผู้วิจัย / ผู้จัดทำ (Author)' : 'Author / Researcher')}</label>
+        <input type="text" id="rb-author" class="glass-input sm" value="${escapeHtml(savedMeta.author)}" placeholder="${escapeHtml(isTh ? 'เช่น ดร. สมชาย วิจัยดี' : 'e.g., Dr. Jane Doe')}" />
+      </div>
+      <div class="form-field">
+        <label class="form-label" for="rb-org">${escapeHtml(isTh ? 'หน่วยงาน / ห้องปฏิบัติการ (Organization)' : 'Organization / Laboratory')}</label>
+        <input type="text" id="rb-org" class="glass-input sm" value="${escapeHtml(savedMeta.organization)}" placeholder="${escapeHtml(isTh ? 'เช่น ภาควิชาวิศวกรรมเคมี' : 'e.g., Process R&D Laboratory')}" />
+      </div>
+    </div>
+
+    <div class="glass-card" style="padding:12px 14px;">
+      <div class="flex items-center justify-between gap-2" style="margin-bottom:8px;">
+        <span class="form-label" style="margin:0;">${escapeHtml(isTh ? 'หัวข้อที่รวมในรายงาน (Sections)' : 'Report Sections')}</span>
+        <span class="text-xs text-muted">${escapeHtml(design.name || '')}</span>
+      </div>
+      <div class="term-checklist">
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-sec-summary" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'สรุปแผนการทดลอง (Design Summary)' : 'Design Summary')}</span>
+        </label>
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-sec-runtable" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'ตารางการทดลอง (Run Table)' : 'Run Table')}</span>
+        </label>
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-sec-anova" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'ตาราง ANOVA และสัมประสิทธิ์' : 'ANOVA & Coefficients')}</span>
+        </label>
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-sec-equations" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'สมการถดถอย (Coded / Actual)' : 'Coded / Actual Equations')}</span>
+        </label>
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-sec-alerts" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'ข้อเสนอแนะและคำเตือนสถิติ' : 'Smart Alerts')}</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="glass-card" style="padding:12px 14px;">
+      <div class="flex items-center justify-between gap-2" style="margin-bottom:8px;flex-wrap:wrap;">
+        <span class="form-label" style="margin:0;">${escapeHtml(
+          isTh ? 'รูปกราฟความละเอียดสูงที่ต้องการฝัง (2× White PNG)' : 'Embedded High-DPI Charts (2× White PNG)'
+        )}</span>
+        ${
+          responses.length > 1
+            ? `
+              <div class="glass-segmented" id="rb-scope-seg" role="group" aria-label="Chart Response Scope">
+                <button type="button" class="glass-segmented-btn active" data-rb-scope="active">${escapeHtml(
+                  isTh ? `เฉพาะ ${activeRespLabel}` : `Active (${activeRespLabel})`
+                )}</button>
+                <button type="button" class="glass-segmented-btn" data-rb-scope="all">${escapeHtml(
+                  isTh ? `ทุกผลตอบสนอง (${responses.length})` : `All Responses (${responses.length})`
+                )}</button>
+              </div>
+            `
+            : `<span class="glass-badge badge-info">${escapeHtml(activeRespLabel)}</span>`
+        }
+      </div>
+      <div class="term-checklist">
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-chart-normal" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'Normal Probability Plot' : 'Normal Probability Plot')}</span>
+        </label>
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-chart-respred" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'Residuals vs. Predicted' : 'Residuals vs. Predicted')}</span>
+        </label>
+        <label class="term-chip selected" style="cursor:pointer;">
+          <input type="checkbox" id="rb-chart-boxcox" checked style="margin:0;" />
+          <span>${escapeHtml(isTh ? 'Box-Cox Power Transform' : 'Box-Cox Power Transform')}</span>
+        </label>
+        <label class="term-chip ${hasContourSupport ? 'selected' : ''}" style="cursor:${hasContourSupport ? 'pointer' : 'not-allowed'};opacity:${hasContourSupport ? '1' : '0.58'};">
+          <input type="checkbox" id="rb-chart-contour" ${hasContourSupport ? 'checked' : 'disabled'} style="margin:0;" />
+          <span>${escapeHtml(
+            hasContourSupport
+              ? isTh
+                ? '2D Response Contour'
+                : '2D Response Contour'
+              : isTh
+                ? '2D Contour (ต้องมีปัจจัยตัวเลข ≥ 2)'
+                : '2D Contour (requires ≥ 2 numeric factors)'
+          )}</span>
+        </label>
+      </div>
+      <div class="text-xs text-muted" id="rb-chart-hint" style="margin-top:8px;"></div>
+    </div>
+  `;
+
+  const footerEl = document.createElement('div');
+  footerEl.className = 'flex items-center justify-between gap-2 w-full';
+  footerEl.innerHTML = `
+    <div id="rb-status" class="flex items-center gap-2 text-xs text-muted" style="min-height:20px;"></div>
+    <div class="flex items-center gap-2">
+      <button type="button" class="glass-btn" id="rb-cancel-btn" data-modal-close>${escapeHtml(
+        isTh ? 'ยกเลิก' : 'Cancel'
+      )}</button>
+      <button type="button" class="glass-btn-primary" id="rb-generate-btn">${escapeHtml(
+        isTh ? 'สร้างและดาวน์โหลดรายงาน' : 'Generate & Download'
+      )}</button>
+    </div>
+  `;
+
+  const syncChipStates = () => {
+    bodyEl.querySelectorAll('.term-chip input[type="checkbox"]').forEach((chk) => {
+      chk.closest('.term-chip')?.classList.toggle('selected', chk.checked);
+    });
+    const checkedCharts = [
+      bodyEl.querySelector('#rb-chart-normal')?.checked,
+      bodyEl.querySelector('#rb-chart-respred')?.checked,
+      bodyEl.querySelector('#rb-chart-boxcox')?.checked,
+      bodyEl.querySelector('#rb-chart-contour')?.checked,
+    ].filter(Boolean).length;
+    const respMult = selectedScope === 'all' ? Math.max(1, responses.length) : responses.length > 0 ? 1 : 0;
+    const estTotal = checkedCharts * respMult;
+    const hintEl = bodyEl.querySelector('#rb-chart-hint');
+    if (hintEl) {
+      if (estTotal === 0) {
+        hintEl.textContent = isTh
+          ? 'ไม่ได้เลือกรูปกราฟ — จะสร้างเฉพาะตารางสถิติและสมการ'
+          : 'No charts selected — report will contain tables and equations only.';
+      } else {
+        hintEl.textContent = isTh
+          ? `จะสร้างและฝังรูปกราฟความละเอียดสูงสูงสุด ${estTotal} รูป (กราฟ Box-Cox จะรวมเฉพาะเมื่อข้อมูลมีค่าบวก)`
+          : `Up to ${estTotal} high-DPI chart figure${estTotal === 1 ? '' : 's'} will be embedded (Box-Cox included when response values are positive).`;
+      }
+    }
+  };
+
+  bodyEl.querySelector('#rb-format-seg')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-rb-format]');
+    if (!btn) return;
+    selectedFormat = btn.dataset.rbFormat;
+    bodyEl.querySelectorAll('[data-rb-format]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.rbFormat === selectedFormat);
+    });
+  });
+
+  bodyEl.querySelector('#rb-lang-seg')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-rb-lang]');
+    if (!btn) return;
+    selectedReportLang = btn.dataset.rbLang;
+    bodyEl.querySelectorAll('[data-rb-lang]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.rbLang === selectedReportLang);
+    });
+  });
+
+  bodyEl.querySelector('#rb-scope-seg')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-rb-scope]');
+    if (!btn) return;
+    selectedScope = btn.dataset.rbScope;
+    bodyEl.querySelectorAll('[data-rb-scope]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.rbScope === selectedScope);
+    });
+    syncChipStates();
+  });
+
+  bodyEl.querySelectorAll('.term-chip input[type="checkbox"]').forEach((chk) => {
+    chk.addEventListener('change', syncChipStates);
+  });
+  syncChipStates();
+
+  const close = openModal({
+    title: isTh
+      ? 'สร้างรายงานวิจัยพร้อมรูปกราฟ (Publication Report Builder)'
+      : 'Publication Report Builder (w/ High-DPI Charts)',
+    bodyEl,
+    footerEl,
+    size: 'lg',
+  });
+
+  const genBtn = footerEl.querySelector('#rb-generate-btn');
+  const cancelBtn = footerEl.querySelector('#rb-cancel-btn');
+  const statusEl = footerEl.querySelector('#rb-status');
+
+  const setStatus = (msg, spinning = false) => {
+    if (!statusEl) return;
+    if (!msg) {
+      statusEl.innerHTML = '';
+      return;
+    }
+    statusEl.innerHTML = spinning
+      ? `<span class="loading-spinner" style="width:14px;height:14px;border-width:2px;"></span><span>${escapeHtml(msg)}</span>`
+      : `<span>${escapeHtml(msg)}</span>`;
+  };
+
+  genBtn.addEventListener('click', async () => {
+    const author = bodyEl.querySelector('#rb-author')?.value?.trim() || '';
+    const organization = bodyEl.querySelector('#rb-org')?.value?.trim() || '';
+    writeReportMeta(author, organization);
+
+    const include_summary = Boolean(bodyEl.querySelector('#rb-sec-summary')?.checked);
+    const include_run_table = Boolean(bodyEl.querySelector('#rb-sec-runtable')?.checked);
+    const include_anova = Boolean(bodyEl.querySelector('#rb-sec-anova')?.checked);
+    const include_equations = Boolean(bodyEl.querySelector('#rb-sec-equations')?.checked);
+    const include_alerts = Boolean(bodyEl.querySelector('#rb-sec-alerts')?.checked);
+
+    const chartSelection = {
+      normal: Boolean(bodyEl.querySelector('#rb-chart-normal')?.checked),
+      resPred: Boolean(bodyEl.querySelector('#rb-chart-respred')?.checked),
+      boxCox: Boolean(bodyEl.querySelector('#rb-chart-boxcox')?.checked),
+      contour: Boolean(bodyEl.querySelector('#rb-chart-contour')?.checked),
+    };
+    const anyChartRequested =
+      chartSelection.normal ||
+      chartSelection.resPred ||
+      chartSelection.boxCox ||
+      chartSelection.contour;
+
+    const targetRespIndices =
+      selectedScope === 'all'
+        ? responses.map((_, idx) => idx)
+        : responses.length > 0
+          ? [activeIdx]
+          : [];
+
+    genBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+
+    const t0 = performance.now();
+    try {
+      const analyses = getAllAnalysesForExport();
+      let charts = [];
+
+      if (anyChartRequested && targetRespIndices.length > 0) {
+        const plannedPerResp = [
+          chartSelection.normal,
+          chartSelection.resPred,
+          chartSelection.boxCox,
+          chartSelection.contour && hasContourSupport,
+        ].filter(Boolean).length;
+        const plannedCount = plannedPerResp * targetRespIndices.length;
+        setStatus(
+          isTh
+            ? `กำลังเรนเดอร์รูปกราฟความละเอียดสูง ${plannedCount} รูป...`
+            : `Rendering ${plannedCount} high-DPI chart${plannedCount === 1 ? '' : 's'}...`,
+          true
+        );
+
+        charts = await captureReportCharts({
+          table: design,
+          analyses,
+          responseIndices: targetRespIndices,
+          chartSelection,
+          reportLang: selectedReportLang,
+          onProgress: ({ done, total, label }) => {
+            setStatus(
+              isTh
+                ? `กำลังสร้างกราฟ (${done}/${total}): ${label}...`
+                : `Rendering chart (${done}/${total}): ${label}...`,
+              true
+            );
+          },
+        });
+      }
+
+      const extLabel = selectedFormat === 'docx' ? '.docx' : '.html';
+      setStatus(
+        isTh ? `กำลังสร้างไฟล์รายงาน ${extLabel}...` : `Building ${extLabel} report...`,
+        true
+      );
+
+      const report_options = {
+        author,
+        organization,
+        include_summary,
+        include_run_table,
+        include_anova,
+        include_equations,
+        include_alerts,
+        include_charts: anyChartRequested && charts.length > 0,
+        charts,
+      };
+
+      if (selectedFormat === 'docx') {
+        const out = await api.exportBinaryBase64({
+          format: 'docx',
+          table: design,
+          analyses,
+          lang: selectedReportLang,
+          report_options,
+        });
+        recordLatency(performance.now() - t0);
+        const res = await downloadBase64(out.filename, out.base64, out.mime);
+        if (res && res.cancelled) {
+          genBtn.disabled = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+          setStatus('');
+          return;
+        }
+        close();
+        const chartCount = charts.length;
+        const msg =
+          res?.path && isTauri()
+            ? isTh
+              ? `บันทึกรายงานแล้ว: ${res.path} (${chartCount} กราฟ)`
+              : `Saved report: ${res.path} (${chartCount} embedded chart${chartCount === 1 ? '' : 's'})`
+            : chartCount > 0
+              ? isTh
+                ? `ส่งออกรายงาน ${out.filename} พร้อมรูปกราฟ ${chartCount} รูปแล้ว`
+                : `Exported ${out.filename} with ${chartCount} embedded chart${chartCount === 1 ? '' : 's'}`
+              : isTh
+                ? `ส่งออกรายงาน ${out.filename} แล้ว`
+                : `Exported ${out.filename}`;
+        toast(msg, 'good');
+        return;
+      }
+
+      const out = await api.exportText({
+        format: 'html_report',
+        table: design,
+        analyses,
+        lang: selectedReportLang,
+        report_options,
+      });
+      recordLatency(performance.now() - t0);
+      const res = await downloadText(out.filename, out.content, out.mime);
+      if (res && res.cancelled) {
+        genBtn.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
+        setStatus('');
+        return;
+      }
+      if (!isTauri()) {
+        try {
+          const blob = new Blob([out.content], { type: 'text/html;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          window.open(url, '_blank', 'noopener');
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        } catch {
+          // Download already triggered above
+        }
+      }
+      close();
+      const chartCount = charts.length;
+      const msg =
+        res?.path && isTauri()
+          ? isTh
+            ? `บันทึกรายงานแล้ว: ${res.path} (${chartCount} กราฟ)`
+            : `Saved report: ${res.path} (${chartCount} embedded chart${chartCount === 1 ? '' : 's'})`
+          : chartCount > 0
+            ? isTh
+              ? `ส่งออกรายงาน ${out.filename} พร้อมรูปกราฟ ${chartCount} รูปแล้ว`
+              : `Exported ${out.filename} with ${chartCount} embedded chart${chartCount === 1 ? '' : 's'}`
+            : isTh
+              ? `ส่งออกรายงาน ${out.filename} แล้ว`
+              : `Exported ${out.filename}`;
+      toast(msg, 'good');
+    } catch (err) {
+      setStatus('');
+      genBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      toast(err?.message || (isTh ? 'สร้างรายงานไม่สำเร็จ' : 'Failed to generate publication report'), 'error');
+    }
+  });
+}
+
 function parseDelimitedPreview(text, delim) {
   const lines = String(text || '')
     .replace(/\r\n/g, '\n')
@@ -1324,7 +2246,7 @@ function renderHealthPill() {
     <span class="status-dot online"></span>
     <span class="health-pill-label">Rust doe_core · ${modeLbl}</span>
   `;
-  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.1.3'} (${modeLbl})`;
+  dom.ribbonHealthPill.title = `${h.engine || 'LuminaDOE doe_core'} v${h.version || '0.2.0'} (${modeLbl})`;
 }
 
 function renderRibbonLabels() {
@@ -1558,12 +2480,22 @@ function openSamplesPopover(anchor) {
 function openExportPopover(anchor) {
   const wrap = document.createElement('div');
   wrap.className = 'flex-col gap-1';
+  const isTh = state.lang === 'th';
 
   const items = [
+    {
+      fmt: 'report_builder',
+      icon: '📘',
+      label: isTh
+        ? 'สร้างรายงานพร้อมรูปกราฟ (.docx / .html)...'
+        : 'Publication Report Builder (w/ Charts)...',
+      hint: isTh ? 'Word / HTML + PNG' : 'Word / HTML + PNG',
+      isBuilder: true,
+    },
     { fmt: 'doex', icon: '💾', label: t('ribbon.exportDoex'), hint: 'Full project + models (Ctrl+S)' },
     { fmt: 'xlsx', icon: '📊', label: t('ribbon.exportXlsx'), hint: 'Design + ANOVA sheets' },
-    { fmt: 'docx', icon: '📄', label: t('ribbon.exportDocx'), hint: 'APA / Journal report' },
-    { fmt: 'html_report', icon: '🖨', label: t('ribbon.exportHtml'), hint: 'Print-ready PDF/HTML' },
+    { fmt: 'docx', icon: '📄', label: t('ribbon.exportDocx'), hint: 'Quick APA / Journal report' },
+    { fmt: 'html_report', icon: '🖨', label: t('ribbon.exportHtml'), hint: 'Quick print-ready PDF/HTML' },
     { fmt: 'csv', icon: '📑', label: t('ribbon.exportCsv'), hint: 'Comma-separated data' },
     { fmt: 'tsv', icon: '📋', label: t('ribbon.exportTsv'), hint: 'Tab-delimited Excel' },
   ];
@@ -1572,13 +2504,31 @@ function openExportPopover(anchor) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'glass-nav-item';
+    if (it.isBuilder) {
+      btn.setAttribute('data-export-builder', 'true');
+      btn.style.fontWeight = '600';
+      btn.style.background = 'rgba(2, 132, 199, 0.10)';
+      btn.style.border = '1px solid rgba(2, 132, 199, 0.24)';
+    }
     btn.innerHTML = `
       <span class="nav-item-icon">${it.icon}</span>
       <span class="nav-item-label">${escapeHtml(it.label)}</span>
       <span class="nav-item-meta">${escapeHtml(it.hint)}</span>
     `;
-    btn.addEventListener('click', () => handleExport(it.fmt));
+    btn.addEventListener('click', () => {
+      if (it.fmt === 'report_builder') {
+        openReportBuilderModal();
+      } else {
+        handleExport(it.fmt);
+      }
+    });
     wrap.appendChild(btn);
+
+    if (it.isBuilder) {
+      const divider = document.createElement('div');
+      divider.style.cssText = 'height:1px;margin:4px 6px;background:var(--border-subtle,rgba(148,163,184,0.22));';
+      wrap.appendChild(divider);
+    }
   });
 
   return openPopover(anchor, wrap);
@@ -1842,17 +2792,17 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.1.3)</div>
-            <div class="alert-body">คำนวณ Type III ANOVA, Box-Cox, Auto Reduction + Hierarchy, Tukey HSD, WebGL2 3D Surface และ Multi-Response Desirability เทียบเท่ามาตรฐาน Design-Expert โดยข้อมูลไม่ถูกส่งออกนอกเครื่อง</div>
+            <div class="alert-title">เอนจินสถิติ Pure-Rust ออฟไลน์ 100% (v0.2.0)</div>
+            <div class="alert-body">คำนวณ Type III ANOVA, Box-Cox, Auto Reduction + Hierarchy, Tukey / Dunnett / Games-Howell Post-Hoc, DSD &amp; D-Optimal, Augment Design, WebGL2 3D Surface และ Multi-Response Desirability เทียบเท่ามาตรฐาน Design-Expert โดยข้อมูลไม่ถูกส่งออกนอกเครื่อง</div>
           </div>
         </div>
         <div>
           <strong>ขั้นตอนการใช้งาน 4 สเต็ป:</strong>
           <ol style="margin:6px 0 0 18px;padding:0;">
-            <li><strong>สร้างหรือนำเข้าแผนการทดลอง:</strong> กด <code>+ สร้างการทดลองใหม่</code> (รองรับ CCD, Box-Behnken, 2-Level Full/Fractional, Plackett-Burman, General ANOVA) หรือ <strong>ลากไฟล์</strong> <code>.xlsx</code>, <code>.csv</code>, <code>.doex</code>, <code>.dxpx</code> มาวางในหน้าต่างนี้ได้เลย</li>
-            <li><strong>กรอกผลทดลอง:</strong> เปิด <em>ตารางการทดลอง</em> แล้ววางข้อมูลจาก Excel ด้วย <code>Ctrl+V</code> หรือติ๊ก <code>Ignore</code> เพื่อยกเว้น Run ที่ผิดปกติชั่วคราว</li>
-            <li><strong>วิเคราะห์ 7 แท็บ:</strong> ไล่จาก <em>Transform (Box-Cox) → Fit Summary → Model (Auto Reduction) → ANOVA &amp; Post-Hoc → Diagnostics → Model Graphs (2D Contour / 3D Surface)</em> พร้อมเลื่อน Slider ด้านขวาแบบเรียลไทม์</li>
-            <li><strong>หาสภาวะเหมาะสุดและส่งออก:</strong> ใช้ <em>Optimization (Numerical / Overlay Sweet Spot)</em> → <em>Confirmation</em> แล้วกด <code>ส่งออก</code> เป็น Word (<code>.docx</code>), Excel (<code>.xlsx</code>), หรือรูป <code>PNG 600 DPI / SVG</code></li>
+            <li><strong>สร้างหรือนำเข้าแผนการทดลอง:</strong> กด <code>+ สร้างการทดลองใหม่</code> (รองรับ CCD, Box-Behnken, <strong>DSD (Definitive Screening)</strong>, <strong>D-Optimal</strong>, 2-Level Full/Fractional, Plackett-Burman, General ANOVA) หรือ <strong>ลากไฟล์</strong> <code>.xlsx</code>, <code>.csv</code>, <code>.doex</code>, <code>.dxpx</code> มาวางในหน้าต่างนี้ได้เลย</li>
+            <li><strong>กรอกผลทดลองและต่อยอดแผน (Augment Design):</strong> เปิด <em>ตารางการทดลอง</em> แล้ววางข้อมูลจาก Excel ด้วย <code>Ctrl+V</code>, ติ๊ก <code>Ignore</code> เพื่อยกเว้น Run ผิดปกติ หรือใช้ <strong>Augment Design</strong> (Fold-over / เพิ่มจุด Axial เป็น CCD / เพิ่ม Center Points)</li>
+            <li><strong>วิเคราะห์ 7 แท็บ:</strong> ไล่จาก <em>Transform (Box-Cox) → Fit Summary → Model (Auto Reduction) → ANOVA &amp; Post-Hoc (Levene/Bartlett, Dunnett, Games-Howell) → Diagnostics → Model Graphs (2D Contour / 3D Surface)</em> พร้อมเลื่อน Slider ด้านขวาแบบเรียลไทม์</li>
+            <li><strong>หาสภาวะเหมาะสุดและส่งออกรายงาน:</strong> ใช้ <em>Optimization (Numerical / Overlay Sweet Spot)</em> → <em>Confirmation</em> แล้วกด <code>ส่งออก → สร้างรายงานพร้อมรูปกราฟ</code> เพื่อสร้างรายงาน Word (<code>.docx</code>) / HTML พร้อมรูปกราฟความละเอียดสูง (High-DPI PNG), Excel (<code>.xlsx</code>), หรือรูป <code>PNG 600 DPI / SVG</code></li>
           </ol>
         </div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
@@ -1872,17 +2822,17 @@ function openQuickStartHelpModal() {
         <div class="alert-info">
           <span class="alert-icon">⚡</span>
           <div class="alert-content">
-            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.1.3)</div>
-            <div class="alert-body">Design-Expert-parity Type III ANOVA, Box-Cox transforms, hierarchical auto model reduction, Tukey HSD post-hoc, WebGL2 3D response surfaces, and Derringer-Suich multi-response optimization.</div>
+            <div class="alert-title">100% Offline Pure-Rust DOE &amp; ANOVA Engine (v0.2.0)</div>
+            <div class="alert-body">Design-Expert-parity Type III ANOVA, Box-Cox transforms, hierarchical auto model reduction, Tukey / Dunnett / Games-Howell post-hoc, DSD &amp; D-Optimal designs, Augment Design, WebGL2 3D response surfaces, and Derringer-Suich multi-response optimization.</div>
           </div>
         </div>
         <div>
           <strong>4-Step Scientific Workflow:</strong>
           <ol style="margin:6px 0 0 18px;padding:0;">
-            <li><strong>Create or Import Design:</strong> Click <code>+ New Design</code> (CCD, Box-Behnken, 2-Level Full/Fractional, Plackett-Burman, General Factorial) or <strong>drag &amp; drop</strong> any <code>.xlsx</code>, <code>.csv</code>, <code>.doex</code>, or <code>.dxpx</code> file onto this window.</li>
-            <li><strong>Enter Measurements:</strong> Open <em>Design Sheet</em> and paste directly from Excel (<code>Ctrl+V</code>), or toggle <code>Ignore</code> to exclude an outlier run without deleting data.</li>
-            <li><strong>Analyze (7-Step Ribbon):</strong> Follow <em>Transform (Box-Cox) → Fit Summary → Model (Auto Reduction) → ANOVA &amp; Post-Hoc → Diagnostics → Model Graphs (2D Contour / 3D Surface)</em> with live Factors Tool sliders.</li>
-            <li><strong>Optimize &amp; Publish:</strong> Run <em>Numerical Optimization</em> &amp; <em>Graphical Overlay (Sweet Spot)</em>, verify with <em>Confirmation Runs</em>, and export <code>.docx</code>, <code>.xlsx</code>, <code>HTML/PDF</code>, or clean white <code>PNG 600 DPI / SVG</code> charts.</li>
+            <li><strong>Create or Import Design:</strong> Click <code>+ New Design</code> (CCD, Box-Behnken, <strong>DSD / Definitive Screening</strong>, <strong>D-Optimal</strong>, 2-Level Full/Fractional, Plackett-Burman, General Factorial) or <strong>drag &amp; drop</strong> any <code>.xlsx</code>, <code>.csv</code>, <code>.doex</code>, or <code>.dxpx</code> file onto this window.</li>
+            <li><strong>Enter Measurements &amp; Augment:</strong> Open <em>Design Sheet</em> and paste directly from Excel (<code>Ctrl+V</code>), toggle <code>Ignore</code> on outlier runs, or use <strong>Augment Design</strong> (Fold-Over, Add Axial to CCD, Add Center Points, Replicate Runs).</li>
+            <li><strong>Analyze (7-Step Ribbon):</strong> Follow <em>Transform (Box-Cox) → Fit Summary → Model (Auto Reduction) → ANOVA &amp; Post-Hoc (Levene/Bartlett, Dunnett, Games-Howell) → Diagnostics → Model Graphs (2D Contour / 3D Surface)</em> with live Factors Tool sliders.</li>
+            <li><strong>Optimize &amp; Publish:</strong> Run <em>Numerical Optimization</em> &amp; <em>Graphical Overlay (Sweet Spot)</em>, verify with <em>Confirmation Runs</em>, and open <code>Export → Publication Report Builder</code> for <strong>embedded-chart <code>.docx</code> / HTML reports</strong> (with high-DPI PNGs), <code>.xlsx</code>, or clean white <code>PNG 600 DPI / SVG</code> charts.</li>
           </ol>
         </div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">

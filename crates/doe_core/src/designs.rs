@@ -7,11 +7,13 @@
 
 use std::collections::BTreeSet;
 
+use crate::coding::{generate_terms_for_order, PredictionRowEncoder};
 use crate::error::{DoeError, DoeResult};
+use crate::math::linalg::{Matrix, Svd, DEFAULT_RANK_TOL};
 use crate::math::optim::Rng;
 use crate::types::{
-    factor_symbol, DesignKind, DesignTable, FactorDef, FactorType, FactorValue, PointType,
-    ResponseDef, RunRow,
+    factor_symbol, DesignKind, DesignTable, FactorDef, FactorType, FactorValue, ModelOrder,
+    PointType, ResponseDef, RunRow,
 };
 
 // ============================================================================
@@ -2274,7 +2276,1353 @@ pub fn generate_historical_data(
 }
 
 // ============================================================================
-// 8. Classic Benchmark & Demo Datasets
+// 8. Definitive Screening Design (DSD — Jones & Nachtsheim 2011 / Xiao et al. 2012)
+// ============================================================================
+
+/// Configuration for a Definitive Screening Design (DSD) with `k = 3..=12` numeric factors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefinitiveScreeningConfig {
+    pub name: String,
+    pub factors: Vec<FactorDef>,
+    pub responses: Vec<ResponseDef>,
+    /// Extra center points beyond the 1 required base center run (total centers = `1 + extra_center_points`).
+    pub extra_center_points: usize,
+    /// Number of blocks: 1 (default) or 2 (foldover pairs split evenly across blocks).
+    pub blocks: usize,
+    pub randomize: bool,
+    pub seed: Option<u64>,
+}
+
+impl DefinitiveScreeningConfig {
+    pub fn new(factors: Vec<FactorDef>, responses: Vec<ResponseDef>) -> Self {
+        let name = format!("Definitive Screening Design (k={})", factors.len());
+        Self {
+            name,
+            factors,
+            responses,
+            extra_center_points: 0,
+            blocks: 1,
+            randomize: false,
+            seed: None,
+        }
+    }
+}
+
+/// Construct an exact Conference Matrix `C` of even order `m` (`m in {4, 6, 8, 10, 12}`)
+/// via the Paley quadratic-residue construction over `GF(q)` where `q = m - 1`:
+/// - `C[i][i] = 0` for all `i`,
+/// - `C[i][j] in {-1, +1}` for all `i != j`,
+/// - `C^T * C = (m - 1) * I_m`.
+fn build_conference_matrix(m: usize) -> DoeResult<Vec<Vec<i8>>> {
+    let q = m.saturating_sub(1);
+    if !matches!(m, 4 | 6 | 8 | 10 | 12) {
+        return Err(DoeError::InvalidInput(format!(
+            "Conference matrix construction supports even orders m in {{4, 6, 8, 10, 12}}, got {}",
+            m
+        )));
+    }
+
+    let mut c = vec![vec![0i8; m]; m];
+    // Border row 0: [0, +1, +1, ..., +1]
+    // Border col 0: [0, s, s, ..., s]^T where s = +1 if q == 1 (mod 4) else -1
+    let border_sign: i8 = if q % 4 == 1 { 1 } else { -1 };
+    for idx in 1..m {
+        c[0][idx] = 1;
+        c[idx][0] = border_sign;
+    }
+
+    if q == 9 {
+        // GF(9) = GF(3)[t] / (t^2 + 1).
+        // Elements encoded as (a, b) with a, b in {0, 1, 2} representing a + b*t.
+        // Non-zero squares in GF(9)* are precisely {(1,0), (2,0), (0,1), (0,2)},
+        // i.e., elements where (a == 0) ^ (b == 0).
+        let elems: [(u8, u8); 9] = [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+        ];
+        for i in 0..9 {
+            for j in 0..9 {
+                if i == j {
+                    c[i + 1][j + 1] = 0;
+                } else {
+                    let da = (elems[j].0 + 3 - elems[i].0) % 3;
+                    let db = (elems[j].1 + 3 - elems[i].1) % 3;
+                    c[i + 1][j + 1] = if da == 0 || db == 0 { 1 } else { -1 };
+                }
+            }
+        }
+    } else {
+        // Prime q in {3, 5, 7, 11}: Legendre symbol chi(d) = +1 if d is a non-zero square mod q else -1.
+        let mut is_quad_res = vec![false; q];
+        for x in 1..q {
+            is_quad_res[(x * x) % q] = true;
+        }
+        for i in 0..q {
+            for j in 0..q {
+                if i == j {
+                    c[i + 1][j + 1] = 0;
+                } else {
+                    let diff = (j + q - i) % q;
+                    c[i + 1][j + 1] = if is_quad_res[diff] { 1 } else { -1 };
+                }
+            }
+        }
+    }
+
+    Ok(c)
+}
+
+/// Generate a Definitive Screening Design (DSD, Jones & Nachtsheim 2011 / Xiao, Lin & Bai 2012)
+/// for `k = 3..=12` numeric factors from an exact conference matrix `C_m` (`m = max(4, even >= k)`).
+///
+/// Properties guaranteed by construction:
+/// - Main effects are mutually orthogonal (`X_i^T X_j = 0`).
+/// - Main effects are strictly orthogonal to every 2FI (`X_i^T (X_a X_b) = 0`) and every pure
+///   quadratic term (`X_i^T X_a^2 = 0`).
+/// - All `k` main effects and `k` pure quadratic terms are simultaneously estimable (`rank = 1 + 2k`).
+pub fn generate_definitive_screening(config: &DefinitiveScreeningConfig) -> DoeResult<DesignTable> {
+    let factors = validate_and_normalize_factors(&config.factors, 3, false, true, false)?;
+    let k = factors.len();
+    if k > 12 {
+        return Err(DoeError::InvalidInput(format!(
+            "Definitive Screening Design supports k = 3..=12 numeric factors, got {}",
+            k
+        )));
+    }
+    if config.blocks != 1 && config.blocks != 2 {
+        return Err(DoeError::InvalidInput(format!(
+            "Definitive Screening Design supports 1 or 2 blocks, got {}",
+            config.blocks
+        )));
+    }
+
+    let m = if k % 2 == 0 { k } else { k + 1 }.max(4);
+    let conf = build_conference_matrix(m)?;
+    let total_centers = 1usize
+        .checked_add(config.extra_center_points)
+        .ok_or_else(|| DoeError::InvalidInput("Center point count overflowed".to_string()))?;
+
+    let mut rows_by_block: Vec<Vec<RunRow>> = vec![Vec::new(); config.blocks];
+
+    let make_edge_row = |blk_idx: usize, row_idx: usize, sign: f64| -> DoeResult<RunRow> {
+        let mut vals = Vec::with_capacity(k);
+        for (j, f) in factors.iter().enumerate() {
+            let coded = sign * (conf[row_idx][j] as f64);
+            vals.push(decode_coded_level(f, coded)?);
+        }
+        Ok(RunRow {
+            std_order: 0,
+            run_order: 0,
+            block: blk_idx + 1,
+            point_type: PointType::Edge,
+            factors: vals,
+            responses: vec![None; config.responses.len()],
+            ignored: false,
+            note: String::new(),
+        })
+    };
+
+    if config.blocks == 1 {
+        // Emit +C[0..m][0..k], then -C[0..m][0..k]
+        for i in 0..m {
+            rows_by_block[0].push(make_edge_row(0, i, 1.0)?);
+        }
+        for i in 0..m {
+            rows_by_block[0].push(make_edge_row(0, i, -1.0)?);
+        }
+    } else {
+        // Split m foldover pairs evenly across the 2 blocks so every main effect stays strictly
+        // orthogonal to the block contrast.
+        let half = m / 2;
+        for i in 0..half {
+            rows_by_block[0].push(make_edge_row(0, i, 1.0)?);
+        }
+        for i in 0..half {
+            rows_by_block[0].push(make_edge_row(0, i, -1.0)?);
+        }
+        for i in half..m {
+            rows_by_block[1].push(make_edge_row(1, i, 1.0)?);
+        }
+        for i in half..m {
+            rows_by_block[1].push(make_edge_row(1, i, -1.0)?);
+        }
+    }
+
+    let center_vals = factors
+        .iter()
+        .map(|f| decode_coded_level(f, 0.0))
+        .collect::<DoeResult<Vec<_>>>()?;
+    let base_centers = total_centers / config.blocks;
+    let rem_centers = total_centers % config.blocks;
+    for (blk_idx, blk_rows) in rows_by_block.iter_mut().enumerate() {
+        let count = base_centers + usize::from(blk_idx < rem_centers);
+        for _ in 0..count {
+            blk_rows.push(RunRow {
+                std_order: 0,
+                run_order: 0,
+                block: blk_idx + 1,
+                point_type: PointType::Center,
+                factors: center_vals.clone(),
+                responses: vec![None; config.responses.len()],
+                ignored: false,
+                note: String::new(),
+            });
+        }
+    }
+
+    let seed = config.seed.unwrap_or(42);
+    let rows = finalize_rows(rows_by_block, config.randomize, seed);
+    let notes = format!(
+        "Definitive Screening Design (k={}, C_{} conference matrix, {} foldover edge + {} center = {} runs, {} block(s))",
+        k,
+        m,
+        2 * m,
+        total_centers,
+        rows.len(),
+        config.blocks
+    );
+
+    Ok(DesignTable {
+        name: if config.name.trim().is_empty() {
+            format!("Definitive Screening Design (k={})", k)
+        } else {
+            config.name.clone()
+        },
+        kind: DesignKind::DefinitiveScreening,
+        factors,
+        responses: config.responses.clone(),
+        rows,
+        notes,
+    })
+}
+
+// ============================================================================
+// 9. D-Optimal Custom Design (Meyer-Nachtsheim Coordinate Exchange)
+// ============================================================================
+
+/// Configuration for a D-Optimal custom experimental design using multi-start
+/// Fedorov / Meyer-Nachtsheim coordinate exchange.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DOptimalConfig {
+    pub name: String,
+    pub factors: Vec<FactorDef>,
+    pub responses: Vec<ResponseDef>,
+    pub model_order: ModelOrder,
+    /// Total number of runs `N >= p` (if 0, defaults to `p + 5`). Maximum 500.
+    pub num_runs: usize,
+    /// Optional forced center runs (default 0).
+    pub center_points: usize,
+    /// Number of random multi-start coordinate-exchange restarts (if 0, defaults to 16).
+    pub num_starts: usize,
+    pub randomize: bool,
+    pub seed: Option<u64>,
+}
+
+impl DOptimalConfig {
+    pub fn new(
+        factors: Vec<FactorDef>,
+        responses: Vec<ResponseDef>,
+        model_order: ModelOrder,
+        num_runs: usize,
+    ) -> Self {
+        let name = format!("D-Optimal {} Design (k={})", model_order.as_str(), factors.len());
+        Self {
+            name,
+            factors,
+            responses,
+            model_order,
+            num_runs,
+            center_points: 0,
+            num_starts: 16,
+            randomize: false,
+            seed: None,
+        }
+    }
+}
+
+/// Invert a symmetric positive-definite `p x p` row-major matrix via Cholesky factorization
+/// `A = L * L^T`, returning `(A^-1, ln|A|)` or `None` if `A` is not numerically SPD.
+fn cholesky_invert_spd(a: &[f64], p: usize) -> Option<(Vec<f64>, f64)> {
+    let mut l = vec![0.0_f64; p * p];
+    let mut log_det = 0.0_f64;
+    for i in 0..p {
+        let row_i = i * p;
+        for j in 0..=i {
+            let row_j = j * p;
+            let mut sum = a[row_i + j];
+            for k in 0..j {
+                sum -= l[row_i + k] * l[row_j + k];
+            }
+            if i == j {
+                if sum <= 1e-14 || !sum.is_finite() {
+                    return None;
+                }
+                let diag = sum.sqrt();
+                l[row_i + i] = diag;
+                log_det += 2.0 * diag.ln();
+            } else {
+                l[row_i + j] = sum / l[row_j + j];
+            }
+        }
+    }
+
+    let mut l_inv = vec![0.0_f64; p * p];
+    for i in 0..p {
+        let row_i = i * p;
+        let inv_d = 1.0 / l[row_i + i];
+        if !inv_d.is_finite() {
+            return None;
+        }
+        l_inv[row_i + i] = inv_d;
+        for j in 0..i {
+            let mut sum = 0.0_f64;
+            for k in j..i {
+                sum += l[row_i + k] * l_inv[k * p + j];
+            }
+            l_inv[row_i + j] = -sum * inv_d;
+        }
+    }
+
+    let mut inv = vec![0.0_f64; p * p];
+    for i in 0..p {
+        for j in i..p {
+            let mut sum = 0.0_f64;
+            for k in j..p {
+                sum += l_inv[k * p + i] * l_inv[k * p + j];
+            }
+            inv[i * p + j] = sum;
+            inv[j * p + i] = sum;
+        }
+    }
+
+    Some((inv, log_det))
+}
+
+#[inline]
+fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
+    let mut sum = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+#[inline]
+fn mat_vec_flat(m: &[f64], x: &[f64], out: &mut [f64], p: usize) {
+    for i in 0..p {
+        let row = &m[i * p..(i + 1) * p];
+        let mut s = 0.0_f64;
+        for j in 0..p {
+            s += row[j] * x[j];
+        }
+        out[i] = s;
+    }
+}
+
+fn build_xtx_flat(design_x: &[Vec<f64>], p: usize, ridge: f64) -> Vec<f64> {
+    let mut xtx = vec![0.0_f64; p * p];
+    for row in design_x {
+        for i in 0..p {
+            let xi = row[i];
+            if xi == 0.0 {
+                continue;
+            }
+            let out_row = &mut xtx[i * p..(i + 1) * p];
+            for j in i..p {
+                out_row[j] += xi * row[j];
+            }
+        }
+    }
+    for i in 0..p {
+        xtx[i * p + i] += ridge;
+        for j in (i + 1)..p {
+            xtx[j * p + i] = xtx[i * p + j];
+        }
+    }
+    xtx
+}
+
+/// Generate a D-Optimal custom experimental design maximizing `|X^T X|` for arbitrary
+/// numeric and/or categoric factors and any `ModelOrder` (`Linear`, `TwoFI`, `Quadratic`, etc.)
+/// using multi-start Meyer-Nachtsheim coordinate exchange with exact Sherman-Morrison updates.
+pub fn generate_d_optimal(config: &DOptimalConfig) -> DoeResult<DesignTable> {
+    let factors = validate_and_normalize_factors(&config.factors, 1, false, false, false)?;
+    let k = factors.len();
+    for f in &factors {
+        if let FactorType::Categoric { levels } = &f.kind {
+            if levels.len() < 2 {
+                return Err(DoeError::InvalidInput(format!(
+                    "Categoric factor '{}' must have at least 2 levels for a D-Optimal design",
+                    f.id
+                )));
+            }
+        }
+    }
+
+    let terms = generate_terms_for_order(&factors, config.model_order);
+    let encoder = PredictionRowEncoder::new(&factors, &terms, 0, false)?;
+    let p = encoder.num_cols();
+
+    let num_runs = if config.num_runs == 0 {
+        p + 5
+    } else {
+        config.num_runs
+    };
+    if num_runs < p {
+        return Err(DoeError::InvalidInput(format!(
+            "D-Optimal design requires num_runs ({}) >= number of model parameters p ({})",
+            num_runs, p
+        )));
+    }
+    if num_runs > 500 {
+        return Err(DoeError::InvalidInput(format!(
+            "D-Optimal design supports at most 500 runs, got {}",
+            num_runs
+        )));
+    }
+    if config.center_points > num_runs {
+        return Err(DoeError::InvalidInput(format!(
+            "center_points ({}) cannot exceed num_runs ({})",
+            config.center_points, num_runs
+        )));
+    }
+    let has_numeric = factors.iter().any(|f| f.is_numeric());
+    if config.center_points > 0 && !has_numeric {
+        return Err(DoeError::InvalidInput(
+            "Forced center points require at least one numeric factor".to_string(),
+        ));
+    }
+
+    let num_starts = if config.num_starts == 0 {
+        16
+    } else {
+        config.num_starts
+    };
+    let seed = config.seed.unwrap_or(20270101);
+    let mut rng = Rng::new(seed);
+
+    // Candidate coordinate grid per factor (textbook Meyer-Nachtsheim)
+    let numeric_candidates: Vec<f64> = match config.model_order {
+        ModelOrder::Quadratic => vec![-1.0, 0.0, 1.0],
+        ModelOrder::Cubic => vec![-1.0, -1.0 / 3.0, 1.0 / 3.0, 1.0],
+        ModelOrder::Mean | ModelOrder::Linear | ModelOrder::TwoFI => vec![-1.0, 1.0],
+    };
+
+    let factor_cand_counts: Vec<usize> = factors
+        .iter()
+        .map(|f| match &f.kind {
+            FactorType::Numeric { .. } => numeric_candidates.len(),
+            FactorType::Categoric { levels } => levels.len(),
+        })
+        .collect();
+
+    // Prepare forced center rows (if any): numeric factors at coded 0.0; categoric factors cycled
+    // evenly in mixed-radix order across forced center runs.
+    let n_fixed = config.center_points;
+    let mut fixed_num: Vec<Vec<f64>> = Vec::with_capacity(n_fixed);
+    let mut fixed_cat: Vec<Vec<usize>> = Vec::with_capacity(n_fixed);
+    for c_idx in 0..n_fixed {
+        let mut rem = c_idx;
+        let mut cn = vec![0.0_f64; k];
+        let mut cc = vec![0usize; k];
+        for (fi, f) in factors.iter().enumerate() {
+            match &f.kind {
+                FactorType::Numeric { .. } => {
+                    cn[fi] = 0.0;
+                }
+                FactorType::Categoric { levels } => {
+                    let lvls = levels.len();
+                    cc[fi] = rem % lvls;
+                    rem /= lvls;
+                }
+            }
+        }
+        fixed_num.push(cn);
+        fixed_cat.push(cc);
+    }
+
+    // Reusable scratch buffers (zero allocations inside coordinate exchange sweeps)
+    let mut cand_x = vec![0.0_f64; p];
+    let mut best_cand_x = vec![0.0_f64; p];
+    let mut u_old = vec![0.0_f64; p];
+    let mut u_new = vec![0.0_f64; p];
+    let mut best_u_new = vec![0.0_f64; p];
+    let mut w_vec = vec![0.0_f64; p];
+
+    let mut best_overall: Option<(f64, Vec<Vec<f64>>, Vec<Vec<usize>>)> = None;
+
+    for start_idx in 0..num_starts {
+        let mut cur_num: Vec<Vec<f64>> = Vec::with_capacity(num_runs);
+        let mut cur_cat: Vec<Vec<usize>> = Vec::with_capacity(num_runs);
+        let mut design_x: Vec<Vec<f64>> = Vec::with_capacity(num_runs);
+
+        // Insert fixed center rows first
+        for i in 0..n_fixed {
+            cur_num.push(fixed_num[i].clone());
+            cur_cat.push(fixed_cat[i].clone());
+            let mut row_x = vec![0.0_f64; p];
+            encoder.encode_coded_into(&fixed_num[i], &fixed_cat[i], &mut row_x)?;
+            design_x.push(row_x);
+        }
+
+        if start_idx == 0 {
+            // Start 0: Sequential D-augmentation initialization guarantees a non-singular
+            // full-rank starting design even when num_runs == p (saturated).
+            let init_ridge = 1e-6_f64;
+            let mut m_seq = vec![0.0_f64; p * p];
+            for d in 0..p {
+                m_seq[d * p + d] = 1.0 / init_ridge;
+            }
+            for row_x in &design_x {
+                mat_vec_flat(&m_seq, row_x, &mut u_new, p);
+                let denom = 1.0 + dot_slice(row_x, &u_new);
+                let inv_denom = 1.0 / denom;
+                for r in 0..p {
+                    let ur = u_new[r] * inv_denom;
+                    for c in 0..p {
+                        m_seq[r * p + c] -= ur * u_new[c];
+                    }
+                }
+            }
+
+            let n_trials = (4 * p).clamp(32, 128);
+            let mut trial_num = vec![0.0_f64; k];
+            let mut trial_cat = vec![0usize; k];
+            let mut best_row_num = vec![0.0_f64; k];
+            let mut best_row_cat = vec![0usize; k];
+            for _ in n_fixed..num_runs {
+                let mut best_var = f64::NEG_INFINITY;
+                for _ in 0..n_trials {
+                    for fi in 0..k {
+                        let idx = (rng.next_u64() as usize) % factor_cand_counts[fi];
+                        if factors[fi].is_numeric() {
+                            trial_num[fi] = numeric_candidates[idx];
+                            trial_cat[fi] = 0;
+                        } else {
+                            trial_num[fi] = 0.0;
+                            trial_cat[fi] = idx;
+                        }
+                    }
+                    encoder.encode_coded_into(&trial_num, &trial_cat, &mut cand_x)?;
+                    mat_vec_flat(&m_seq, &cand_x, &mut u_new, p);
+                    let var = dot_slice(&cand_x, &u_new);
+                    if var > best_var {
+                        best_var = var;
+                        best_row_num.copy_from_slice(&trial_num);
+                        best_row_cat.copy_from_slice(&trial_cat);
+                        best_cand_x.copy_from_slice(&cand_x);
+                        best_u_new.copy_from_slice(&u_new);
+                    }
+                }
+                let denom = 1.0 + best_var;
+                let inv_denom = 1.0 / denom;
+                for r in 0..p {
+                    let ur = best_u_new[r] * inv_denom;
+                    for c in 0..p {
+                        m_seq[r * p + c] -= ur * best_u_new[c];
+                    }
+                }
+                cur_num.push(best_row_num.clone());
+                cur_cat.push(best_row_cat.clone());
+                design_x.push(best_cand_x.clone());
+            }
+        } else {
+            // Random multi-start initialization
+            for _ in n_fixed..num_runs {
+                let mut cn = vec![0.0_f64; k];
+                let mut cc = vec![0usize; k];
+                for fi in 0..k {
+                    let idx = (rng.next_u64() as usize) % factor_cand_counts[fi];
+                    if factors[fi].is_numeric() {
+                        cn[fi] = numeric_candidates[idx];
+                    } else {
+                        cc[fi] = idx;
+                    }
+                }
+                let mut row_x = vec![0.0_f64; p];
+                encoder.encode_coded_into(&cn, &cc, &mut row_x)?;
+                cur_num.push(cn);
+                cur_cat.push(cc);
+                design_x.push(row_x);
+            }
+        }
+
+        // Coordinate exchange helper closure-style loop:
+        // Phase 1: if initial matrix is rank-deficient, run up to 3 ridge=1e-6 sweeps to reach full rank.
+        // Phase 2: run up to 15 exact (ridge=1e-12) coordinate exchange sweeps until convergence.
+        let run_exchange_phase = |ridge: f64,
+                                  max_sweeps: usize,
+                                  cur_num: &mut [Vec<f64>],
+                                  cur_cat: &mut [Vec<usize>],
+                                  design_x: &mut [Vec<f64>],
+                                  cand_x: &mut [f64],
+                                  best_cand_x: &mut [f64],
+                                  u_old: &mut [f64],
+                                  u_new: &mut [f64],
+                                  best_u_new: &mut [f64],
+                                  w_vec: &mut [f64]|
+         -> DoeResult<bool> {
+            let xtx0 = build_xtx_flat(design_x, p, ridge);
+            let Some((mut m_inv, _)) = cholesky_invert_spd(&xtx0, p) else {
+                return Ok(false);
+            };
+
+            for _sweep in 0..max_sweeps {
+                let mut improved = false;
+                for i in n_fixed..num_runs {
+                    mat_vec_flat(&m_inv, &design_x[i], u_old, p);
+                    let mut d_old = dot_slice(&design_x[i], u_old);
+
+                    for fi in 0..k {
+                        let is_num = factors[fi].is_numeric();
+                        let n_cands = factor_cand_counts[fi];
+                        if n_cands <= 1 {
+                            continue;
+                        }
+                        let orig_num = cur_num[i][fi];
+                        let orig_cat = cur_cat[i][fi];
+
+                        let mut best_ratio = 1.0 + 1e-9;
+                        let mut best_cand_idx: Option<usize> = None;
+                        let mut best_d_new = 0.0_f64;
+                        let mut best_d_cross = 0.0_f64;
+
+                        for c_idx in 0..n_cands {
+                            if is_num {
+                                let val = numeric_candidates[c_idx];
+                                if (val - orig_num).abs() < 1e-14 {
+                                    continue;
+                                }
+                                cur_num[i][fi] = val;
+                            } else {
+                                if c_idx == orig_cat {
+                                    continue;
+                                }
+                                cur_cat[i][fi] = c_idx;
+                            }
+
+                            encoder.encode_coded_into(&cur_num[i], &cur_cat[i], cand_x)?;
+                            mat_vec_flat(&m_inv, cand_x, u_new, p);
+                            let d_new = dot_slice(cand_x, u_new);
+                            let d_cross = dot_slice(&design_x[i], u_new);
+                            let det_ratio = (1.0 + d_new) * (1.0 - d_old) + d_cross * d_cross;
+
+                            if det_ratio > best_ratio {
+                                best_ratio = det_ratio;
+                                best_cand_idx = Some(c_idx);
+                                best_d_new = d_new;
+                                best_d_cross = d_cross;
+                                best_cand_x.copy_from_slice(cand_x);
+                                best_u_new.copy_from_slice(u_new);
+                            }
+                        }
+
+                        if let Some(chosen) = best_cand_idx {
+                            if is_num {
+                                cur_num[i][fi] = numeric_candidates[chosen];
+                            } else {
+                                cur_cat[i][fi] = chosen;
+                            }
+
+                            // Two-step Sherman-Morrison rank-2 update:
+                            // Step 1: Add x_new first (denom1 = 1 + d_new >= 1, always safe)
+                            // Step 2: Remove x_old second (denom2 = det_ratio / denom1 > 0)
+                            let denom1 = 1.0 + best_d_new;
+                            let inv_denom1 = 1.0 / denom1;
+                            let cross_over_d1 = best_d_cross * inv_denom1;
+                            for r in 0..p {
+                                w_vec[r] = u_old[r] - cross_over_d1 * best_u_new[r];
+                            }
+                            let denom2 = best_ratio * inv_denom1;
+
+                            design_x[i].copy_from_slice(best_cand_x);
+
+                            if denom2 > 1e-9 && denom2.is_finite() {
+                                let inv_denom2 = 1.0 / denom2;
+                                for r in 0..p {
+                                    let ur = best_u_new[r] * inv_denom1;
+                                    let wr = w_vec[r] * inv_denom2;
+                                    let row_m = &mut m_inv[r * p..(r + 1) * p];
+                                    for c in 0..p {
+                                        row_m[c] += wr * w_vec[c] - ur * best_u_new[c];
+                                    }
+                                }
+                            } else {
+                                let xtx = build_xtx_flat(design_x, p, ridge);
+                                if let Some((fresh_m, _)) = cholesky_invert_spd(&xtx, p) {
+                                    m_inv = fresh_m;
+                                } else {
+                                    return Ok(false);
+                                }
+                            }
+
+                            mat_vec_flat(&m_inv, &design_x[i], u_old, p);
+                            d_old = dot_slice(&design_x[i], u_old);
+                            improved = true;
+                        } else {
+                            // Restore original coordinate
+                            if is_num {
+                                cur_num[i][fi] = orig_num;
+                            } else {
+                                cur_cat[i][fi] = orig_cat;
+                            }
+                        }
+                    }
+                }
+
+                // Refresh M = (X^T X + ridge I)^-1 at end of sweep to eliminate drift
+                let xtx = build_xtx_flat(design_x, p, ridge);
+                if let Some((fresh_m, _)) = cholesky_invert_spd(&xtx, p) {
+                    m_inv = fresh_m;
+                } else {
+                    return Ok(false);
+                }
+
+                if !improved {
+                    break;
+                }
+            }
+            Ok(true)
+        };
+
+        // Check if already full rank; if not, run ridge-regularized sweeps first
+        let xtx_init = build_xtx_flat(&design_x, p, 0.0);
+        if cholesky_invert_spd(&xtx_init, p).is_none() {
+            let _ = run_exchange_phase(
+                1e-6,
+                4,
+                &mut cur_num,
+                &mut cur_cat,
+                &mut design_x,
+                &mut cand_x,
+                &mut best_cand_x,
+                &mut u_old,
+                &mut u_new,
+                &mut best_u_new,
+                &mut w_vec,
+            )?;
+        }
+
+        // Exact coordinate exchange phase
+        let _ = run_exchange_phase(
+            1e-12,
+            15,
+            &mut cur_num,
+            &mut cur_cat,
+            &mut design_x,
+            &mut cand_x,
+            &mut best_cand_x,
+            &mut u_old,
+            &mut u_new,
+            &mut best_u_new,
+            &mut w_vec,
+        )?;
+
+        // Score final design via exact unregularized Cholesky log|X^T X|
+        let xtx_final = build_xtx_flat(&design_x, p, 0.0);
+        if let Some((_, log_det)) = cholesky_invert_spd(&xtx_final, p) {
+            let is_better = match &best_overall {
+                None => true,
+                Some((best_ld, _, _)) => log_det > *best_ld,
+            };
+            if is_better {
+                best_overall = Some((log_det, cur_num, cur_cat));
+            }
+        }
+    }
+
+    let (_, best_num, best_cat) = best_overall.ok_or_else(|| {
+        DoeError::SingularMatrix(format!(
+            "Failed to find a full-rank D-Optimal design for Model={} (p={}, N={}, center_points={})",
+            config.model_order.as_str(),
+            p,
+            num_runs,
+            config.center_points
+        ))
+    })?;
+
+    // Final exact SVD verification of rank and log|X^T X| = sum(2 * ln(s_i))
+    let mut best_x_rows = Vec::with_capacity(num_runs);
+    for i in 0..num_runs {
+        let mut rx = vec![0.0_f64; p];
+        encoder.encode_coded_into(&best_num[i], &best_cat[i], &mut rx)?;
+        best_x_rows.push(rx);
+    }
+    let x_mat = Matrix::from_rows(&best_x_rows)?;
+    let svd = Svd::decompose(&x_mat);
+    let rank = svd.rank(DEFAULT_RANK_TOL);
+    if rank < p {
+        return Err(DoeError::SingularMatrix(format!(
+            "D-Optimal design is rank-deficient (rank {} < p = {})",
+            rank, p
+        )));
+    }
+    let exact_log_det: f64 = svd.s.iter().take(p).map(|&s| 2.0 * s.ln()).sum();
+    let d_eff_pct = 100.0 * (exact_log_det / (p as f64)).exp() / (num_runs as f64);
+
+    // Build DesignTable rows
+    let mut rows = Vec::with_capacity(num_runs);
+    for i in 0..num_runs {
+        let mut vals = Vec::with_capacity(k);
+        let mut all_numeric_center = has_numeric;
+        for (fi, f) in factors.iter().enumerate() {
+            match &f.kind {
+                FactorType::Numeric { .. } => {
+                    let coded = best_num[i][fi];
+                    if coded.abs() > 1e-12 {
+                        all_numeric_center = false;
+                    }
+                    vals.push(decode_coded_level(f, coded)?);
+                }
+                FactorType::Categoric { levels } => {
+                    vals.push(FactorValue::Categoric(levels[best_cat[i][fi]].clone()));
+                }
+            }
+        }
+        let point_type = if i < n_fixed || all_numeric_center {
+            PointType::Center
+        } else {
+            PointType::Custom
+        };
+        rows.push(RunRow {
+            std_order: 0,
+            run_order: 0,
+            block: 1,
+            point_type,
+            factors: vals,
+            responses: vec![None; config.responses.len()],
+            ignored: false,
+            note: String::new(),
+        });
+    }
+
+    let final_rows = finalize_rows(vec![rows], config.randomize, seed);
+    let notes = format!(
+        "D-Optimal design (Model: {}, p={}, N={}, log|X'X|={:.4}, D-eff={:.2}%, starts={})",
+        config.model_order.as_str(),
+        p,
+        num_runs,
+        exact_log_det,
+        d_eff_pct,
+        num_starts
+    );
+
+    Ok(DesignTable {
+        name: if config.name.trim().is_empty() {
+            format!("D-Optimal {} Design (k={}, N={})", config.model_order.as_str(), k, num_runs)
+        } else {
+            config.name.clone()
+        },
+        kind: DesignKind::DOptimal,
+        factors,
+        responses: config.responses.clone(),
+        rows: final_rows,
+        notes,
+    })
+}
+
+// ============================================================================
+// 10. Design Augmentation (Fold-Over, Axial/CCD Upgrade, Center Points, Replicates)
+// ============================================================================
+
+/// Augmentation strategy for sequential experimentation on an existing [`DesignTable`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AugmentMode {
+    /// Flip signs of all numeric (and 2-level categoric) factors into a new block.
+    FoldOverAll,
+    /// Flip sign of a single factor index into a new block.
+    FoldOverSingle { factor_index: usize },
+    /// Append 2k axial (star) points + optional center points in a new block, upgrading to CentralComposite.
+    AddAxialToCcd { alpha: CcdAlpha, center_points: usize },
+    /// Append center points (in current or new block).
+    AddCenterPoints { count: usize, new_block: bool },
+    /// Replicate all active runs `copies` time(s) (in current or new block).
+    ReplicateRuns { copies: usize, new_block: bool },
+}
+
+/// Configuration for [`augment_design`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AugmentConfig {
+    pub mode: AugmentMode,
+    pub randomize_new_runs: bool,
+    pub seed: Option<u64>,
+}
+
+fn reflect_factor_value(def: &FactorDef, val: &FactorValue, strict_categoric: bool) -> DoeResult<FactorValue> {
+    match (&def.kind, val) {
+        (FactorType::Numeric { low, high }, FactorValue::Numeric(v)) => {
+            let reflected = low + high - v;
+            let mid = 0.5 * (low + high);
+            let snapped = if (reflected - *low).abs() < 1e-12 {
+                *low
+            } else if (reflected - *high).abs() < 1e-12 {
+                *high
+            } else if (reflected - mid).abs() < 1e-12 {
+                mid
+            } else if reflected == 0.0 {
+                0.0
+            } else {
+                reflected
+            };
+            Ok(FactorValue::Numeric(snapped))
+        }
+        (FactorType::Categoric { levels }, FactorValue::Categoric(s)) => {
+            if levels.len() == 2 {
+                if s == &levels[0] {
+                    Ok(FactorValue::Categoric(levels[1].clone()))
+                } else if s == &levels[1] {
+                    Ok(FactorValue::Categoric(levels[0].clone()))
+                } else {
+                    Err(DoeError::InvalidInput(format!(
+                        "Unknown categoric level '{}' for factor '{}'",
+                        s, def.id
+                    )))
+                }
+            } else if strict_categoric {
+                Err(DoeError::InvalidInput(format!(
+                    "Cannot fold over categoric factor '{}' with {} levels (requires 2 levels)",
+                    def.id,
+                    levels.len()
+                )))
+            } else {
+                Ok(val.clone())
+            }
+        }
+        _ => Err(DoeError::InvalidInput(format!(
+            "Factor value type mismatch for factor '{}'",
+            def.id
+        ))),
+    }
+}
+
+/// Sequentially augment an existing [`DesignTable`] while preserving 100% of original rows
+/// (`std_order`, `run_order`, `block`, measured `responses`, `ignored`, `note`) untouched.
+pub fn augment_design(table: &DesignTable, config: &AugmentConfig) -> DoeResult<DesignTable> {
+    if table.factors.is_empty() {
+        return Err(DoeError::InvalidInput(
+            "Cannot augment a design with no factors".to_string(),
+        ));
+    }
+    if table.rows.is_empty() {
+        return Err(DoeError::InsufficientData(
+            "Cannot augment a design with no existing rows".to_string(),
+        ));
+    }
+
+    let active_rows: Vec<&RunRow> = table.rows.iter().filter(|r| !r.ignored).collect();
+    if active_rows.is_empty() {
+        return Err(DoeError::InsufficientData(
+            "Cannot augment a design with no active (non-ignored) rows".to_string(),
+        ));
+    }
+
+    let max_block = table
+        .rows
+        .iter()
+        .map(|r| r.block)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let next_block = max_block + 1;
+    let max_std = table
+        .rows
+        .iter()
+        .map(|r| r.std_order)
+        .max()
+        .unwrap_or(table.rows.len());
+    let max_run = table
+        .rows
+        .iter()
+        .map(|r| r.run_order)
+        .max()
+        .unwrap_or(table.rows.len());
+    let n_resp = table.responses.len();
+
+    let mut out = table.clone();
+    let mut new_row_groups: Vec<Vec<RunRow>> = Vec::new();
+    let aug_summary: String;
+
+    match &config.mode {
+        AugmentMode::FoldOverAll => {
+            let non_centers: Vec<&RunRow> = active_rows
+                .iter()
+                .copied()
+                .filter(|r| r.point_type != PointType::Center)
+                .collect();
+            if non_centers.is_empty() {
+                return Err(DoeError::InvalidInput(
+                    "FoldOverAll requires at least one non-center active run".to_string(),
+                ));
+            }
+            let mut group = Vec::with_capacity(non_centers.len());
+            for row in non_centers {
+                if row.factors.len() != table.factors.len() {
+                    return Err(DoeError::InvalidInput(
+                        "Row factor length does not match design factor definitions".to_string(),
+                    ));
+                }
+                let reflected = table
+                    .factors
+                    .iter()
+                    .zip(row.factors.iter())
+                    .map(|(def, val)| reflect_factor_value(def, val, false))
+                    .collect::<DoeResult<Vec<_>>>()?;
+                group.push(RunRow {
+                    std_order: 0,
+                    run_order: 0,
+                    block: next_block,
+                    point_type: row.point_type,
+                    factors: reflected,
+                    responses: vec![None; n_resp],
+                    ignored: false,
+                    note: "Augmented (Fold-Over)".to_string(),
+                });
+            }
+            aug_summary = format!("Fold-Over All (+{} runs in Block {})", group.len(), next_block);
+            new_row_groups.push(group);
+        }
+
+        AugmentMode::FoldOverSingle { factor_index } => {
+            let f_idx = *factor_index;
+            if f_idx >= table.factors.len() {
+                return Err(DoeError::InvalidInput(format!(
+                    "FoldOverSingle factor_index {} out of range ({} factors)",
+                    f_idx,
+                    table.factors.len()
+                )));
+            }
+            if let FactorType::Categoric { levels } = &table.factors[f_idx].kind {
+                if levels.len() != 2 {
+                    return Err(DoeError::InvalidInput(format!(
+                        "FoldOverSingle requires a numeric or 2-level categoric factor, but '{}' has {} levels",
+                        table.factors[f_idx].id,
+                        levels.len()
+                    )));
+                }
+            }
+            let non_centers: Vec<&RunRow> = active_rows
+                .iter()
+                .copied()
+                .filter(|r| r.point_type != PointType::Center)
+                .collect();
+            if non_centers.is_empty() {
+                return Err(DoeError::InvalidInput(
+                    "FoldOverSingle requires at least one non-center active run".to_string(),
+                ));
+            }
+            let mut group = Vec::with_capacity(non_centers.len());
+            let note_str = format!("Augmented (Fold-Over {})", table.factors[f_idx].id);
+            for row in non_centers {
+                if row.factors.len() != table.factors.len() {
+                    return Err(DoeError::InvalidInput(
+                        "Row factor length does not match design factor definitions".to_string(),
+                    ));
+                }
+                let mut new_vals = row.factors.clone();
+                new_vals[f_idx] =
+                    reflect_factor_value(&table.factors[f_idx], &row.factors[f_idx], true)?;
+                group.push(RunRow {
+                    std_order: 0,
+                    run_order: 0,
+                    block: next_block,
+                    point_type: row.point_type,
+                    factors: new_vals,
+                    responses: vec![None; n_resp],
+                    ignored: false,
+                    note: note_str.clone(),
+                });
+            }
+            aug_summary = format!(
+                "Fold-Over {} (+{} runs in Block {})",
+                table.factors[f_idx].id,
+                group.len(),
+                next_block
+            );
+            new_row_groups.push(group);
+        }
+
+        AugmentMode::AddAxialToCcd {
+            alpha,
+            center_points,
+        } => {
+            let numeric_indices: Vec<usize> = table
+                .factors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| if f.is_numeric() { Some(i) } else { None })
+                .collect();
+            let k_num = numeric_indices.len();
+            if k_num < 2 {
+                return Err(DoeError::InvalidInput(format!(
+                    "AddAxialToCcd requires at least 2 numeric factors, found {}",
+                    k_num
+                )));
+            }
+
+            let fact_count = active_rows
+                .iter()
+                .filter(|r| r.point_type == PointType::Factorial)
+                .count();
+            let n_f = if fact_count > 0 {
+                fact_count
+            } else {
+                active_rows
+                    .iter()
+                    .filter(|r| r.point_type != PointType::Center)
+                    .count()
+            };
+            if n_f == 0 {
+                return Err(DoeError::InvalidInput(
+                    "AddAxialToCcd requires at least one non-center active run".to_string(),
+                ));
+            }
+            let existing_centers = active_rows
+                .iter()
+                .filter(|r| r.point_type == PointType::Center)
+                .count();
+            let total_centers = existing_centers
+                .checked_add(*center_points)
+                .ok_or_else(|| DoeError::InvalidInput("Center point count overflowed".to_string()))?;
+
+            let alpha_val = compute_ccd_alpha(*alpha, k_num, n_f, total_centers)?;
+
+            let mut group = Vec::with_capacity(2 * k_num + *center_points);
+            for &target_idx in &numeric_indices {
+                for &sign in &[-1.0_f64, 1.0_f64] {
+                    let mut vals = Vec::with_capacity(table.factors.len());
+                    for (idx, f) in table.factors.iter().enumerate() {
+                        match &f.kind {
+                            FactorType::Numeric { .. } => {
+                                let coded = if idx == target_idx {
+                                    sign * alpha_val
+                                } else {
+                                    0.0
+                                };
+                                vals.push(decode_coded_level(f, coded)?);
+                            }
+                            FactorType::Categoric { levels } => {
+                                let first = levels.first().ok_or_else(|| {
+                                    DoeError::InvalidInput(format!(
+                                        "Categoric factor '{}' has no levels",
+                                        f.id
+                                    ))
+                                })?;
+                                vals.push(FactorValue::Categoric(first.clone()));
+                            }
+                        }
+                    }
+                    group.push(RunRow {
+                        std_order: 0,
+                        run_order: 0,
+                        block: next_block,
+                        point_type: PointType::Axial,
+                        factors: vals,
+                        responses: vec![None; n_resp],
+                        ignored: false,
+                        note: "Augmented (Axial)".to_string(),
+                    });
+                }
+            }
+
+            if *center_points > 0 {
+                let mut center_vals = Vec::with_capacity(table.factors.len());
+                for f in &table.factors {
+                    match &f.kind {
+                        FactorType::Numeric { .. } => {
+                            center_vals.push(decode_coded_level(f, 0.0)?);
+                        }
+                        FactorType::Categoric { levels } => {
+                            let first = levels.first().ok_or_else(|| {
+                                DoeError::InvalidInput(format!(
+                                    "Categoric factor '{}' has no levels",
+                                    f.id
+                                ))
+                            })?;
+                            center_vals.push(FactorValue::Categoric(first.clone()));
+                        }
+                    }
+                }
+                for _ in 0..*center_points {
+                    group.push(RunRow {
+                        std_order: 0,
+                        run_order: 0,
+                        block: next_block,
+                        point_type: PointType::Center,
+                        factors: center_vals.clone(),
+                        responses: vec![None; n_resp],
+                        ignored: false,
+                        note: "Augmented (Center)".to_string(),
+                    });
+                }
+            }
+
+            if k_num == table.factors.len() {
+                out.kind = DesignKind::CentralComposite;
+            }
+            aug_summary = format!(
+                "Axial CCD Upgrade (+{} axial, +{} center in Block {}, alpha={:.6} [{}])",
+                2 * k_num,
+                center_points,
+                next_block,
+                alpha_val,
+                alpha.as_str()
+            );
+            new_row_groups.push(group);
+        }
+
+        AugmentMode::AddCenterPoints { count, new_block } => {
+            if *count == 0 {
+                return Err(DoeError::InvalidInput(
+                    "AddCenterPoints count must be at least 1".to_string(),
+                ));
+            }
+            let has_numeric = table.factors.iter().any(|f| f.is_numeric());
+            if !has_numeric {
+                return Err(DoeError::InvalidInput(
+                    "Center points require at least one numeric factor".to_string(),
+                ));
+            }
+            let target_block = if *new_block { next_block } else { max_block };
+
+            let cat_indices: Vec<usize> = table
+                .factors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| if f.is_categoric() { Some(i) } else { None })
+                .collect();
+
+            let mut cat_combos: Vec<Vec<String>> = Vec::new();
+            if !cat_indices.is_empty() {
+                for row in &active_rows {
+                    let combo: Vec<String> = cat_indices
+                        .iter()
+                        .map(|&idx| row.factors[idx].as_str().unwrap_or("").to_string())
+                        .collect();
+                    if !cat_combos.contains(&combo) {
+                        cat_combos.push(combo);
+                    }
+                }
+            }
+
+            let mut group = Vec::with_capacity(*count);
+            for c_idx in 0..*count {
+                let mut vals = Vec::with_capacity(table.factors.len());
+                let mut cat_pos = 0usize;
+                for f in &table.factors {
+                    match &f.kind {
+                        FactorType::Numeric { .. } => {
+                            vals.push(decode_coded_level(f, 0.0)?);
+                        }
+                        FactorType::Categoric { levels } => {
+                            let lvl = if !cat_combos.is_empty() {
+                                cat_combos[c_idx % cat_combos.len()][cat_pos].clone()
+                            } else {
+                                levels[c_idx % levels.len()].clone()
+                            };
+                            cat_pos += 1;
+                            vals.push(FactorValue::Categoric(lvl));
+                        }
+                    }
+                }
+                group.push(RunRow {
+                    std_order: 0,
+                    run_order: 0,
+                    block: target_block,
+                    point_type: PointType::Center,
+                    factors: vals,
+                    responses: vec![None; n_resp],
+                    ignored: false,
+                    note: "Augmented (Center)".to_string(),
+                });
+            }
+            aug_summary = format!("Add Center Points (+{} runs in Block {})", count, target_block);
+            new_row_groups.push(group);
+        }
+
+        AugmentMode::ReplicateRuns { copies, new_block } => {
+            if *copies == 0 {
+                return Err(DoeError::InvalidInput(
+                    "ReplicateRuns copies must be at least 1".to_string(),
+                ));
+            }
+            let total_added = active_rows
+                .len()
+                .checked_mul(*copies)
+                .ok_or_else(|| DoeError::InvalidInput("Replicated run count overflowed".to_string()))?;
+            if total_added > MAX_GENERATED_RUNS {
+                return Err(DoeError::InvalidInput(format!(
+                    "Augmented run count ({}) exceeds safety limit ({})",
+                    total_added, MAX_GENERATED_RUNS
+                )));
+            }
+            for copy_idx in 0..*copies {
+                let mut group = Vec::with_capacity(active_rows.len());
+                for row in &active_rows {
+                    let blk = if *new_block {
+                        next_block + copy_idx
+                    } else {
+                        row.block
+                    };
+                    group.push(RunRow {
+                        std_order: 0,
+                        run_order: 0,
+                        block: blk,
+                        point_type: row.point_type,
+                        factors: row.factors.clone(),
+                        responses: vec![None; n_resp],
+                        ignored: false,
+                        note: "Augmented (Replicate)".to_string(),
+                    });
+                }
+                new_row_groups.push(group);
+            }
+            aug_summary = format!(
+                "Replicate Runs (+{} runs, {} cop{})",
+                total_added,
+                copies,
+                if *copies == 1 { "y" } else { "ies" }
+            );
+        }
+    }
+
+    // Assign sequential std_order and optional within-group randomized run_order to new runs only.
+    let mut std_counter = max_std + 1;
+    let mut run_counter = max_run + 1;
+    let mut rng = Rng::new(config.seed.unwrap_or(42));
+    for mut group in new_row_groups {
+        for row in &mut group {
+            row.std_order = std_counter;
+            row.run_order = std_counter;
+            std_counter += 1;
+        }
+        if config.randomize_new_runs {
+            rng.shuffle(&mut group);
+        }
+        for row in &mut group {
+            row.run_order = run_counter;
+            run_counter += 1;
+        }
+        out.rows.extend(group);
+    }
+
+    if out.notes.trim().is_empty() {
+        out.notes = format!("Augmented: {}", aug_summary);
+    } else {
+        out.notes = format!("{} | Augmented: {}", out.notes, aug_summary);
+    }
+
+    Ok(out)
+}
+
+// ============================================================================
+// 11. Classic Benchmark & Demo Datasets
 // ============================================================================
 
 /// Built-in textbook and benchmark DOE datasets for demos, tutorials, and statistical verification.
@@ -2456,6 +3804,59 @@ pub mod samples {
         }
         table.notes =
             "3-Factor Box-Behnken benchmark (12 edge + 3 center = 15 runs; true quadratic peak near 75.3 °C, 35.4 min, 1.61 wt%)"
+                .to_string();
+        table
+    }
+
+    /// 5-factor Definitive Screening Design (DSD) bioprocess screening benchmark (15 runs:
+    /// 12 conference-matrix foldover runs + 3 center runs).
+    ///
+    /// Factors: A: pH [6.0..7.5], B: Temp [30..42 °C], C: Agitation [150..350 rpm],
+    /// D: Feed Rate [2..10 mL/h], E: Inoculum [2..8 %].
+    /// Response: R1: Titer (g/L) generated from strong active linear effects A & B,
+    /// interaction AB, and concave quadratic peak B² with small replicate noise so DSD
+    /// identifies both active linear and quadratic effects in only 15 runs.
+    pub fn dsd_bioprocess_screening() -> DesignTable {
+        let factors = vec![
+            FactorDef::numeric("A", "pH", "", 6.0, 7.5),
+            FactorDef::numeric("B", "Temp", "°C", 30.0, 42.0),
+            FactorDef::numeric("C", "Agitation", "rpm", 150.0, 350.0),
+            FactorDef::numeric("D", "Feed Rate", "mL/h", 2.0, 10.0),
+            FactorDef::numeric("E", "Inoculum", "%", 2.0, 8.0),
+        ];
+        let responses = vec![ResponseDef::new("R1", "Titer", "g/L")];
+        let cfg = DefinitiveScreeningConfig {
+            name: "Bioprocess Titer Definitive Screening (5-Factor DSD)".to_string(),
+            factors,
+            responses,
+            extra_center_points: 2,
+            blocks: 1,
+            randomize: false,
+            seed: None,
+        };
+
+        let mut table = generate_definitive_screening(&cfg)
+            .expect("built-in DSD bioprocess screening config must be valid");
+
+        // True surface: y = 8.40 + 1.15*A + 0.85*B + 0.65*AB - 1.60*B^2 + eps
+        // Balanced small experimental noise (~0.05 g/L) uncorrelated with inactive factors C, D, E.
+        let noise: [f64; 15] = [
+            -0.04, 0.05, -0.03, 0.04, -0.05, 0.03, -0.03, 0.04, -0.04, 0.05, -0.02, 0.03, 0.05,
+            -0.06, 0.01,
+        ];
+        for (i, row) in table.rows.iter_mut().enumerate() {
+            let xa = table.factors[0]
+                .encode_numeric(row.factors[0].as_f64().unwrap())
+                .unwrap();
+            let xb = table.factors[1]
+                .encode_numeric(row.factors[1].as_f64().unwrap())
+                .unwrap();
+            let y_raw = 8.40 + 1.15 * xa + 0.85 * xb + 0.65 * xa * xb - 1.60 * xb * xb + noise[i];
+            let y_rounded = (y_raw * 100.0).round() / 100.0;
+            row.responses = vec![Some(y_rounded)];
+        }
+        table.notes =
+            "5-Factor Definitive Screening Design (12 foldover + 3 center = 15 runs; active effects: A, B, AB, B²)"
                 .to_string();
         table
     }
@@ -3064,5 +4465,691 @@ mod tests {
         assert!(fractional_defining_relation(&f4, 0, Some(&["D_ABC".into()])).is_err());
         assert!(fractional_defining_relation(&f4, 0, Some(&["D=A".into()])).is_err());
         assert!(fractional_defining_relation(&f4, 0, Some(&["C=D".into(), "D=C".into()])).is_err());
+    }
+
+    #[test]
+    fn conference_matrices_exact_orthogonality_all_even_orders() {
+        for &m in &[4usize, 6, 8, 10, 12] {
+            let c = build_conference_matrix(m).expect("valid conference matrix order");
+            assert_eq!(c.len(), m);
+            for i in 0..m {
+                assert_eq!(c[i].len(), m);
+                assert_eq!(c[i][i], 0, "C_{} diagonal [{},{}] must be 0", m, i, i);
+                for j in 0..m {
+                    if i != j {
+                        assert!(
+                            c[i][j] == 1 || c[i][j] == -1,
+                            "C_{} off-diagonal [{},{}] must be +/-1, got {}",
+                            m,
+                            i,
+                            j,
+                            c[i][j]
+                        );
+                    }
+                    let mut dot: i32 = 0;
+                    for r in 0..m {
+                        dot += (c[r][i] as i32) * (c[r][j] as i32);
+                    }
+                    let expected = if i == j { (m - 1) as i32 } else { 0 };
+                    assert_eq!(
+                        dot, expected,
+                        "C_{}^T C_{}[{},{}] = {}, expected {}",
+                        m, m, i, j, dot, expected
+                    );
+                }
+            }
+        }
+        assert!(build_conference_matrix(2).is_err());
+        assert!(build_conference_matrix(5).is_err());
+    }
+
+    #[test]
+    fn definitive_screening_all_k_orthogonality_and_quadratic_estimability() {
+        let expected_runs: &[(usize, usize)] = &[
+            (3, 9),
+            (4, 9),
+            (5, 13),
+            (6, 13),
+            (7, 17),
+            (8, 17),
+            (9, 21),
+            (10, 21),
+            (11, 25),
+            (12, 25),
+        ];
+
+        for &(k, n_expected) in expected_runs {
+            let cfg = DefinitiveScreeningConfig::new(numeric_factors(k), one_response());
+            let table = generate_definitive_screening(&cfg).unwrap();
+            assert_eq!(table.kind, DesignKind::DefinitiveScreening);
+            assert_eq!(table.rows.len(), n_expected, "DSD k={} run count mismatch", k);
+            assert_eq!(
+                table.rows.iter().filter(|r| r.point_type == PointType::Edge).count(),
+                n_expected - 1
+            );
+            assert_eq!(
+                table.rows.iter().filter(|r| r.point_type == PointType::Center).count(),
+                1
+            );
+
+            let mat = coded_matrix(&table);
+            // 1. Main effects sum to 0 and are mutually orthogonal
+            for i in 0..k {
+                let sum: f64 = mat.iter().map(|r| r[i]).sum();
+                assert!(sum.abs() < 1e-12, "DSD k={} main {} sum = {}", k, i, sum);
+                for j in (i + 1)..k {
+                    let dot: f64 = mat.iter().map(|r| r[i] * r[j]).sum();
+                    assert!(dot.abs() < 1e-12, "DSD k={} main {},{} dot = {}", k, i, j, dot);
+                }
+                // 2. Main effect i strictly orthogonal to EVERY 2FI (a < b)
+                for a in 0..k {
+                    for b in (a + 1)..k {
+                        let dot: f64 = mat.iter().map(|r| r[i] * r[a] * r[b]).sum();
+                        assert!(
+                            dot.abs() < 1e-12,
+                            "DSD k={} main {} vs 2FI ({},{}) dot = {}",
+                            k,
+                            i,
+                            a,
+                            b,
+                            dot
+                        );
+                    }
+                    // 3. Main effect i strictly orthogonal to EVERY pure quadratic (a^2)
+                    let dot_q: f64 = mat.iter().map(|r| r[i] * r[a] * r[a]).sum();
+                    assert!(
+                        dot_q.abs() < 1e-12,
+                        "DSD k={} main {} vs quad {}^2 dot = {}",
+                        k,
+                        i,
+                        a,
+                        dot_q
+                    );
+                }
+            }
+
+            // 4. Intercept + all k main effects + all k pure quadratic terms simultaneously estimable
+            let mut rows_mq = Vec::with_capacity(mat.len());
+            for r in &mat {
+                let mut v = Vec::with_capacity(1 + 2 * k);
+                v.push(1.0);
+                for j in 0..k {
+                    v.push(r[j]);
+                }
+                for j in 0..k {
+                    v.push(r[j] * r[j]);
+                }
+                rows_mq.push(v);
+            }
+            let x_mq = Matrix::from_rows(&rows_mq).unwrap();
+            let svd = Svd::decompose(&x_mq);
+            let rank = svd.rank(DEFAULT_RANK_TOL);
+            assert_eq!(
+                rank,
+                1 + 2 * k,
+                "DSD k={} main+quadratic rank = {}, expected {}",
+                k,
+                rank,
+                1 + 2 * k
+            );
+        }
+    }
+
+    #[test]
+    fn definitive_screening_blocking_sample_and_validation() {
+        // 2-block DSD with extra center point: main effects strictly orthogonal to blocks
+        let mut cfg = DefinitiveScreeningConfig::new(numeric_factors(6), one_response());
+        cfg.extra_center_points = 1;
+        cfg.blocks = 2;
+        cfg.randomize = true;
+        cfg.seed = Some(77);
+        let table = generate_definitive_screening(&cfg).unwrap();
+        assert_eq!(table.rows.len(), 14);
+        assert_eq!(table.num_blocks(), 2);
+
+        let mat = coded_matrix(&table);
+        for blk in 1..=2 {
+            for col in 0..6 {
+                let sum: f64 = table
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.block == blk)
+                    .map(|(i, _)| mat[i][col])
+                    .sum();
+                assert!(sum.abs() < 1e-12, "Blocked DSD main {} not orthogonal to block {}", col, blk);
+            }
+        }
+
+        // Built-in textbook sample: dsd_bioprocess_screening
+        let bio = samples::dsd_bioprocess_screening();
+        assert_eq!(bio.kind, DesignKind::DefinitiveScreening);
+        assert_eq!(bio.factors.len(), 5);
+        assert_eq!(bio.responses.len(), 1);
+        assert_eq!(bio.rows.len(), 15);
+        assert_eq!(
+            bio.rows.iter().filter(|r| r.point_type == PointType::Edge).count(),
+            12
+        );
+        assert_eq!(
+            bio.rows.iter().filter(|r| r.point_type == PointType::Center).count(),
+            3
+        );
+
+        // Verify ANOVA detects true active linear (A, B), interaction (AB), and quadratic (B^2)
+        let terms = vec![
+            crate::types::ModelTerm::main(0),
+            crate::types::ModelTerm::main(1),
+            crate::types::ModelTerm::main(2),
+            crate::types::ModelTerm::main(3),
+            crate::types::ModelTerm::main(4),
+            crate::types::ModelTerm::interaction2(0, 1),
+            crate::types::ModelTerm::quadratic(1),
+        ];
+        let acfg = crate::types::AnalysisConfig::new(0, terms);
+        let report = crate::anova::analyze_anova(&bio, &acfg).unwrap();
+        for active in ["A", "B", "AB", "B²"] {
+            let row = report
+                .term_rows
+                .iter()
+                .find(|r| r.source == active)
+                .unwrap_or_else(|| panic!("Missing ANOVA row for {}", active));
+            assert!(
+                row.p_value.unwrap() < 0.001,
+                "Expected active DSD term {} to be highly significant, got p = {:?}",
+                active,
+                row.p_value
+            );
+        }
+        for inactive in ["C", "D", "E"] {
+            let row = report
+                .term_rows
+                .iter()
+                .find(|r| r.source == inactive)
+                .unwrap_or_else(|| panic!("Missing ANOVA row for {}", inactive));
+            assert!(
+                row.p_value.unwrap() > 0.1,
+                "Expected inactive DSD term {} to be non-significant, got p = {:?}",
+                inactive,
+                row.p_value
+            );
+        }
+
+        // Validation error paths
+        assert!(generate_definitive_screening(&DefinitiveScreeningConfig::new(
+            numeric_factors(2),
+            one_response()
+        ))
+        .is_err());
+        assert!(generate_definitive_screening(&DefinitiveScreeningConfig::new(
+            numeric_factors(13),
+            one_response()
+        ))
+        .is_err());
+        let mut mixed = numeric_factors(3);
+        mixed.push(FactorDef::categoric("D", "Cat", "", vec!["L".into(), "H".into()]));
+        assert!(generate_definitive_screening(&DefinitiveScreeningConfig::new(
+            mixed,
+            one_response()
+        ))
+        .is_err());
+        let mut bad_blk = DefinitiveScreeningConfig::new(numeric_factors(4), one_response());
+        bad_blk.blocks = 3;
+        assert!(generate_definitive_screening(&bad_blk).is_err());
+    }
+
+    #[test]
+    fn d_optimal_quadratic_rank_efficiency_and_determinism() {
+        let factors = numeric_factors(4);
+        let cfg = DOptimalConfig {
+            name: "4-Factor Quadratic D-Optimal".to_string(),
+            factors: factors.clone(),
+            responses: one_response(),
+            model_order: ModelOrder::Quadratic,
+            num_runs: 20,
+            center_points: 0,
+            num_starts: 16,
+            randomize: false,
+            seed: Some(20270101),
+        };
+
+        let t0 = std::time::Instant::now();
+        let table = generate_d_optimal(&cfg).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(table.kind, DesignKind::DOptimal);
+        assert_eq!(table.rows.len(), 20);
+        assert!(table.notes.contains("D-Optimal design"));
+        assert!(table.notes.contains("log|X'X|="));
+
+        // Verify exact full column rank (p = 15 for 4-factor Quadratic) and compute log|X'X|
+        let terms = generate_terms_for_order(&factors, ModelOrder::Quadratic);
+        let encoded =
+            crate::coding::build_design_matrix(&table, &terms, None, false, false).unwrap();
+        let p = encoded.x.cols;
+        assert_eq!(p, 15);
+        let svd_opt = Svd::decompose(&encoded.x);
+        assert_eq!(svd_opt.rank(DEFAULT_RANK_TOL), p);
+        let opt_log_det: f64 = svd_opt.s.iter().take(p).map(|&s| 2.0 * s.ln()).sum();
+
+        // Compare against random 20-run designs on the same {-1, 0, +1}^4 candidate grid
+        let encoder = PredictionRowEncoder::new(&factors, &terms, 0, false).unwrap();
+        let cands = [-1.0_f64, 0.0, 1.0];
+        let mut rng = Rng::new(98765);
+        let mut best_rand_log_det = f64::NEG_INFINITY;
+        for _ in 0..20 {
+            let mut rows_x = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let cn: Vec<f64> = (0..4).map(|_| cands[(rng.next_u64() as usize) % 3]).collect();
+                let mut rx = vec![0.0_f64; p];
+                encoder.encode_coded_into(&cn, &[0; 4], &mut rx).unwrap();
+                rows_x.push(rx);
+            }
+            let x_rand = Matrix::from_rows(&rows_x).unwrap();
+            let svd_r = Svd::decompose(&x_rand);
+            if svd_r.rank(DEFAULT_RANK_TOL) == p {
+                let ld: f64 = svd_r.s.iter().take(p).map(|&s| 2.0 * s.ln()).sum();
+                if ld > best_rand_log_det {
+                    best_rand_log_det = ld;
+                }
+            }
+        }
+        assert!(
+            opt_log_det > best_rand_log_det + 5.0,
+            "D-Optimal log|X'X| ({:.3}) should significantly exceed random ({:.3}); elapsed={:.2}ms",
+            opt_log_det,
+            best_rand_log_det,
+            elapsed_ms
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms < 50.0,
+            "4-factor Quadratic 20-run D-Optimal took {:.2}ms (budget < 50ms)",
+            elapsed_ms
+        );
+        eprintln!(
+            "[D-Optimal 4f Quad N=20] elapsed={:.2}ms | {} | best_random_log_det={:.4}",
+            elapsed_ms, table.notes, best_rand_log_det
+        );
+
+        // Deterministic reproducibility
+        let table2 = generate_d_optimal(&cfg).unwrap();
+        assert_eq!(table, table2);
+    }
+
+    #[test]
+    fn d_optimal_mixed_categoric_centers_saturated_and_errors() {
+        let mixed_factors = vec![
+            FactorDef::numeric("A", "Temp", "°C", 50.0, 100.0),
+            FactorDef::numeric("B", "Pressure", "bar", 1.0, 5.0),
+            FactorDef::categoric(
+                "C",
+                "Catalyst",
+                "",
+                vec!["Alpha".into(), "Beta".into(), "Gamma".into()],
+            ),
+        ];
+
+        for &order in &[ModelOrder::Linear, ModelOrder::TwoFI, ModelOrder::Quadratic] {
+            let cfg = DOptimalConfig {
+                name: String::new(),
+                factors: mixed_factors.clone(),
+                responses: one_response(),
+                model_order: order,
+                num_runs: 0, // default p + 5
+                center_points: 2,
+                num_starts: 12,
+                randomize: true,
+                seed: Some(1234),
+            };
+            let table = generate_d_optimal(&cfg).unwrap();
+            let terms = generate_terms_for_order(&mixed_factors, order);
+            let encoded =
+                crate::coding::build_design_matrix(&table, &terms, None, false, false).unwrap();
+            let p = encoded.x.cols;
+            assert_eq!(table.rows.len(), p + 5);
+            assert!(
+                table
+                    .rows
+                    .iter()
+                    .filter(|r| r.point_type == PointType::Center)
+                    .count()
+                    >= 2
+            );
+            let svd = Svd::decompose(&encoded.x);
+            assert_eq!(
+                svd.rank(DEFAULT_RANK_TOL),
+                p,
+                "Mixed D-Optimal ({}) failed full rank",
+                order.as_str()
+            );
+        }
+
+        // Saturated N == p (3-factor Quadratic -> p = 10, N = 10)
+        let f3 = numeric_factors(3);
+        let sat_cfg = DOptimalConfig::new(f3.clone(), one_response(), ModelOrder::Quadratic, 10);
+        let sat_table = generate_d_optimal(&sat_cfg).unwrap();
+        let terms3 = generate_terms_for_order(&f3, ModelOrder::Quadratic);
+        let enc3 =
+            crate::coding::build_design_matrix(&sat_table, &terms3, None, false, false).unwrap();
+        assert_eq!(Svd::decompose(&enc3.x).rank(DEFAULT_RANK_TOL), 10);
+
+        // Error paths
+        assert!(generate_d_optimal(&DOptimalConfig::new(
+            f3.clone(),
+            one_response(),
+            ModelOrder::Quadratic,
+            9 // < p = 10
+        ))
+        .is_err());
+        assert!(generate_d_optimal(&DOptimalConfig::new(
+            f3.clone(),
+            one_response(),
+            ModelOrder::Linear,
+            501
+        ))
+        .is_err());
+        let mut too_many_centers =
+            DOptimalConfig::new(f3, one_response(), ModelOrder::Linear, 6);
+        too_many_centers.center_points = 7;
+        assert!(generate_d_optimal(&too_many_centers).is_err());
+
+        let cat_only = vec![FactorDef::categoric("A", "Cat", "", vec!["X".into(), "Y".into()])];
+        let mut cat_ctr = DOptimalConfig::new(cat_only, one_response(), ModelOrder::Linear, 4);
+        cat_ctr.center_points = 1;
+        assert!(generate_d_optimal(&cat_ctr).is_err());
+    }
+
+    #[test]
+    fn augment_design_foldover_resolves_fractional_aliases() {
+        // 2^(4-1) Resolution IV fractional factorial (D = ABC, 8 runs) with measured responses
+        let f4 = numeric_factors(4);
+        let mut frac = generate_fractional_factorial(&FractionalFactorialConfig::new(
+            f4.clone(),
+            one_response(),
+            1,
+        ))
+        .unwrap();
+        for (i, row) in frac.rows.iter_mut().enumerate() {
+            row.responses = vec![Some(50.0 + (i as f64) * 2.5)];
+            row.note = format!("orig-{}", i + 1);
+        }
+
+        let aug = augment_design(
+            &frac,
+            &AugmentConfig {
+                mode: AugmentMode::FoldOverAll,
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(aug.rows.len(), 16);
+        assert_eq!(aug.num_blocks(), 2);
+
+        // Original 8 rows preserved 100% untouched
+        for i in 0..8 {
+            assert_eq!(aug.rows[i], frac.rows[i]);
+        }
+        // New 8 rows in Block 2 with empty responses and exact sign-flipped coordinates
+        let mat = coded_matrix(&aug);
+        for i in 8..16 {
+            assert_eq!(aug.rows[i].block, 2);
+            assert_eq!(aug.rows[i].std_order, i + 1);
+            assert_eq!(aug.rows[i].run_order, i + 1);
+            assert_eq!(aug.rows[i].responses, vec![None]);
+            assert!(!aug.rows[i].ignored);
+            assert_eq!(aug.rows[i].note, "Augmented (Fold-Over)");
+            for col in 0..4 {
+                assert!(
+                    (mat[i][col] + mat[i - 8][col]).abs() < 1e-12,
+                    "Fold-over row {} col {} must be sign-flipped",
+                    i,
+                    col
+                );
+            }
+        }
+
+        // Single-factor fold-over (flip D) on 2^(4-1) Res IV yields D = -ABC in Block 2,
+        // de-aliasing ALL 6 2FIs: rank([1, Block, 4 main, 6 2FI]) == 12
+        let aug_single_d = augment_design(
+            &frac,
+            &AugmentConfig {
+                mode: AugmentMode::FoldOverSingle { factor_index: 3 },
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+        let mat_sd = coded_matrix(&aug_single_d);
+        for i in 8..16 {
+            let prod = mat_sd[i][0] * mat_sd[i][1] * mat_sd[i][2] * mat_sd[i][3];
+            assert!((prod + 1.0).abs() < 1e-12, "Single-D fold-over row {} must satisfy D = -ABC", i);
+        }
+        let two_fi_terms = generate_terms_for_order(&f4, ModelOrder::TwoFI);
+        let enc = crate::coding::build_design_matrix(&aug_single_d, &two_fi_terms, None, true, false)
+            .unwrap();
+        assert_eq!(enc.x.cols, 12);
+        assert_eq!(Svd::decompose(&enc.x).rank(DEFAULT_RANK_TOL), 12);
+
+        // Full fold-over on a 2^(5-2) Res III fractional factorial upgrades it to Res IV:
+        // every main effect becomes strictly orthogonal to every 2FI and to Block!
+        let f5 = numeric_factors(5);
+        let frac_res3 = generate_fractional_factorial(&FractionalFactorialConfig::new(
+            f5,
+            one_response(),
+            2,
+        ))
+        .unwrap();
+        let aug_res4 = augment_design(
+            &frac_res3,
+            &AugmentConfig {
+                mode: AugmentMode::FoldOverAll,
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(aug_res4.rows.len(), 16);
+        let m5 = coded_matrix(&aug_res4);
+        for i in 0..5 {
+            for a in 0..5 {
+                for b in (a + 1)..5 {
+                    let dot: f64 = m5.iter().map(|r| r[i] * r[a] * r[b]).sum();
+                    assert!(
+                        dot.abs() < 1e-12,
+                        "Res III FoldOverAll main {} still aliased with ({},{}): dot={}",
+                        i,
+                        a,
+                        b,
+                        dot
+                    );
+                }
+            }
+        }
+
+        // FoldOverSingle on factor 1 with mixed numeric + 2-level categoric
+        let mixed = vec![
+            FactorDef::numeric("A", "Temp", "°C", 10.0, 30.0),
+            FactorDef::categoric("B", "Cat", "", vec!["Low".into(), "High".into()]),
+        ];
+        let base_mixed =
+            generate_two_level_factorial(&TwoLevelFactorialConfig::new(mixed, one_response()))
+                .unwrap();
+        let single_fo = augment_design(
+            &base_mixed,
+            &AugmentConfig {
+                mode: AugmentMode::FoldOverSingle { factor_index: 1 },
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(single_fo.rows.len(), 8);
+        for i in 0..4 {
+            // Factor 0 unchanged, Factor 1 flipped
+            assert_eq!(single_fo.rows[4 + i].factors[0], base_mixed.rows[i].factors[0]);
+            assert_ne!(single_fo.rows[4 + i].factors[1], base_mixed.rows[i].factors[1]);
+            assert_eq!(single_fo.rows[4 + i].block, 2);
+        }
+    }
+
+    #[test]
+    fn augment_design_axial_to_ccd_centers_replicates_and_errors() {
+        // Augment Montgomery 2^2 + 5 center points into a rotatable CCD in Block 2
+        let base = samples::montgomery_2k_center_yield();
+        assert_eq!(base.rows.len(), 9);
+
+        let ccd_aug = augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::AddAxialToCcd {
+                    alpha: CcdAlpha::Rotatable,
+                    center_points: 2,
+                },
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(ccd_aug.kind, DesignKind::CentralComposite);
+        assert_eq!(ccd_aug.rows.len(), 9 + 4 + 2);
+        assert_eq!(ccd_aug.num_blocks(), 2);
+
+        // Original 9 runs + measured Yield responses in Block 1 preserved 100% untouched
+        for i in 0..9 {
+            assert_eq!(ccd_aug.rows[i], base.rows[i]);
+        }
+        assert_eq!(
+            ccd_aug.rows[9..]
+                .iter()
+                .filter(|r| r.block == 2 && r.point_type == PointType::Axial)
+                .count(),
+            4
+        );
+        assert_eq!(
+            ccd_aug.rows[9..]
+                .iter()
+                .filter(|r| r.block == 2 && r.point_type == PointType::Center)
+                .count(),
+            2
+        );
+
+        // Verify full quadratic estimability: rank([1, Block, A, B, AB, A^2, B^2]) == 7
+        let quad_terms = generate_terms_for_order(&ccd_aug.factors, ModelOrder::Quadratic);
+        let enc =
+            crate::coding::build_design_matrix(&ccd_aug, &quad_terms, None, true, false).unwrap();
+        assert_eq!(enc.x.cols, 7);
+        assert_eq!(Svd::decompose(&enc.x).rank(DEFAULT_RANK_TOL), 7);
+
+        // Also check with center_points: 0 still achieves rank == 7
+        let ccd_aug0 = augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::AddAxialToCcd {
+                    alpha: CcdAlpha::Rotatable,
+                    center_points: 0,
+                },
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ccd_aug0.rows.len(), 13);
+        let enc0 =
+            crate::coding::build_design_matrix(&ccd_aug0, &quad_terms, None, true, false).unwrap();
+        assert_eq!(Svd::decompose(&enc0.x).rank(DEFAULT_RANK_TOL), 7);
+
+        // AddCenterPoints (same block and new block)
+        let ctr_same = augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::AddCenterPoints {
+                    count: 3,
+                    new_block: false,
+                },
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ctr_same.rows.len(), 12);
+        assert_eq!(ctr_same.num_blocks(), 1);
+        assert!(ctr_same.rows[9..].iter().all(|r| r.block == 1 && r.point_type == PointType::Center));
+
+        let ctr_new = augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::AddCenterPoints {
+                    count: 2,
+                    new_block: true,
+                },
+                randomize_new_runs: false,
+                seed: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ctr_new.rows.len(), 11);
+        assert_eq!(ctr_new.num_blocks(), 2);
+        assert!(ctr_new.rows[9..].iter().all(|r| r.block == 2 && r.point_type == PointType::Center));
+
+        // ReplicateRuns with an ignored row and randomized new runs
+        let mut with_ignored = base.clone();
+        with_ignored.rows[0].ignored = true;
+        let rep = augment_design(
+            &with_ignored,
+            &AugmentConfig {
+                mode: AugmentMode::ReplicateRuns {
+                    copies: 2,
+                    new_block: true,
+                },
+                randomize_new_runs: true,
+                seed: Some(99),
+            },
+        )
+        .unwrap();
+        // 9 original + 2 * 8 active = 25 rows; blocks 1, 2, 3
+        assert_eq!(rep.rows.len(), 25);
+        for i in 0..9 {
+            assert_eq!(rep.rows[i], with_ignored.rows[i]);
+        }
+        assert_eq!(rep.rows[9..17].iter().filter(|r| r.block == 2).count(), 8);
+        assert_eq!(rep.rows[17..25].iter().filter(|r| r.block == 3).count(), 8);
+
+        // Error paths
+        assert!(augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::FoldOverSingle { factor_index: 5 },
+                randomize_new_runs: false,
+                seed: None,
+            }
+        )
+        .is_err());
+        assert!(augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::AddCenterPoints {
+                    count: 0,
+                    new_block: false,
+                },
+                randomize_new_runs: false,
+                seed: None,
+            }
+        )
+        .is_err());
+        assert!(augment_design(
+            &base,
+            &AugmentConfig {
+                mode: AugmentMode::ReplicateRuns {
+                    copies: 0,
+                    new_block: false,
+                },
+                randomize_new_runs: false,
+                seed: None,
+            }
+        )
+        .is_err());
     }
 }

@@ -3,11 +3,12 @@ use doe_core::anova::{
     FactorialEffectsReport, FitStatistics, FitSummary, FitSummaryStatus, InterpretationAlert,
     LackOfFitOrderRow, ModelReductionResult, ModelSummaryOrderRow, PostHocLevelSummary,
     PostHocMethod, PostHocPairRow, PostHocReport, ReductionAction, ReductionStep,
-    SequentialOrderRow,
+    SequentialOrderRow, VarianceHomogeneityReport,
 };
 use doe_core::coding::ColumnGroup;
 use doe_core::designs::{
-    BoxBehnkenConfig, CcdAlpha, CcdConfig, FractionalFactorialConfig, GeneralFactorSpec,
+    AugmentConfig, AugmentMode, BoxBehnkenConfig, CcdAlpha, CcdConfig, DOptimalConfig,
+    DefinitiveScreeningConfig, FractionalFactorialConfig, GeneralFactorSpec,
     GeneralFactorialConfig, PlackettBurmanConfig, TwoLevelFactorialConfig,
 };
 use doe_core::diagnostics::{
@@ -18,6 +19,7 @@ use doe_core::evaluation::{
     AliasEntry, CorrelationMap, DesignEvaluationReport, EvaluationDfSummary, FdsCurve,
     SeSurfaceGrid, TermEvalRow,
 };
+use doe_core::io::docx::{ReportChartImage, ReportOptions};
 use doe_core::io::json::{
     analysis_config_to_json as core_analysis_config_to_json,
     design_table_from_json as core_design_table_from_json,
@@ -25,6 +27,7 @@ use doe_core::io::json::{
     transform_spec_from_json as core_transform_spec_from_json,
     transform_spec_to_json as core_transform_spec_to_json, JsonValue,
 };
+use doe_core::io::zip::base64_decode;
 use doe_core::optimization::{
     DesirabilityGrid, FactorGoal, GoalKind, IndividualDesirability, NumericalOptResult,
     OptimizationSolution, OverlayCriterion, OverlayGridResult, ResponseGoal,
@@ -221,6 +224,19 @@ pub(crate) fn opt_u64(val: &JsonValue, key: &str, default: u64) -> DoeResult<u64
     }
 }
 
+pub(crate) fn opt_u64_some(val: &JsonValue, key: &str) -> DoeResult<Option<u64>> {
+    match val.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            DoeError::ParseError(format!(
+                "Field '{}' must be a non-negative integer or null",
+                key
+            ))
+        }),
+    }
+}
+
 pub(crate) fn opt_bool(val: &JsonValue, key: &str, default: bool) -> DoeResult<bool> {
     match val.get(key) {
         None | Some(JsonValue::Null) => Ok(default),
@@ -284,6 +300,10 @@ pub fn design_kind_from_str(s: &str) -> DoeResult<DesignKind> {
         "GeneralFactorial" | "general_factorial" => Ok(DesignKind::GeneralFactorial),
         "CentralComposite" | "central_composite" | "CCD" => Ok(DesignKind::CentralComposite),
         "BoxBehnken" | "box_behnken" | "BBD" => Ok(DesignKind::BoxBehnken),
+        "DefinitiveScreening" | "definitive_screening" | "DSD" | "dsd" => {
+            Ok(DesignKind::DefinitiveScreening)
+        }
+        "DOptimal" | "d_optimal" | "d-optimal" => Ok(DesignKind::DOptimal),
         "HistoricalData" | "historical_data" => Ok(DesignKind::HistoricalData),
         _ => Err(DoeError::ParseError(format!("Unknown DesignKind '{}'", s))),
     }
@@ -379,6 +399,8 @@ pub fn post_hoc_method_to_str(m: PostHocMethod) -> &'static str {
         PostHocMethod::TukeyHsd => "TukeyHsd",
         PostHocMethod::FisherLsd => "FisherLsd",
         PostHocMethod::Bonferroni => "Bonferroni",
+        PostHocMethod::Dunnett => "Dunnett",
+        PostHocMethod::GamesHowell => "GamesHowell",
     }
 }
 
@@ -387,6 +409,8 @@ pub fn post_hoc_method_from_str(s: &str) -> DoeResult<PostHocMethod> {
         "tukeyhsd" | "tukey_hsd" | "tukey" | "hsd" => Ok(PostHocMethod::TukeyHsd),
         "fisherlsd" | "fisher_lsd" | "fisher" | "lsd" => Ok(PostHocMethod::FisherLsd),
         "bonferroni" | "bonf" => Ok(PostHocMethod::Bonferroni),
+        "dunnett" => Ok(PostHocMethod::Dunnett),
+        "gameshowell" | "games_howell" | "games-howell" => Ok(PostHocMethod::GamesHowell),
         _ => Err(DoeError::ParseError(format!(
             "Unknown PostHocMethod '{}'",
             s
@@ -1294,6 +1318,7 @@ pub fn ccd_alpha_from_json(val: &JsonValue) -> DoeResult<CcdAlpha> {
             let a = val
                 .get("custom_alpha")
                 .and_then(parse_flexible_f64)
+                .or_else(|| val.get("alpha_value").and_then(parse_flexible_f64))
                 .or_else(|| {
                     val.get("alpha")
                         .and_then(|v| v.get("value").or(Some(v)))
@@ -1301,7 +1326,8 @@ pub fn ccd_alpha_from_json(val: &JsonValue) -> DoeResult<CcdAlpha> {
                 })
                 .ok_or_else(|| {
                     DoeError::ParseError(
-                        "CentralComposite alpha_mode='Custom' requires finite 'custom_alpha'".into(),
+                        "alpha_mode='Custom' requires finite 'custom_alpha' or 'alpha_value'"
+                            .into(),
                     )
                 })?;
             Ok(CcdAlpha::Custom(a))
@@ -1370,6 +1396,174 @@ pub fn box_behnken_config_from_json(val: &JsonValue) -> DoeResult<BoxBehnkenConf
         blocks,
         randomize,
         seed,
+    })
+}
+
+pub fn definitive_screening_config_from_json(
+    val: &JsonValue,
+) -> DoeResult<DefinitiveScreeningConfig> {
+    let ctx = "DefinitiveScreening params";
+    let factors = factor_defs_from_json(req_field(val, "factors", ctx)?, ctx)?;
+    let responses = response_defs_from_json(val.get("responses"), ctx)?;
+    let name = opt_str(val, "name", "")?;
+    let extra_center_points = if val.get("extra_center_points").is_some() {
+        opt_usize(val, "extra_center_points", 0)?
+    } else {
+        opt_usize(val, "center_points", 0)?
+    };
+    let blocks = if val.get("blocks").is_some() {
+        opt_usize(val, "blocks", 1)?
+    } else {
+        opt_usize(val, "num_blocks", 1)?
+    };
+    let randomize = opt_bool(val, "randomize", true)?;
+    let seed = opt_u64_some(val, "seed")?;
+
+    Ok(DefinitiveScreeningConfig {
+        name,
+        factors,
+        responses,
+        extra_center_points,
+        blocks,
+        randomize,
+        seed,
+    })
+}
+
+pub fn d_optimal_config_from_json(val: &JsonValue) -> DoeResult<DOptimalConfig> {
+    let ctx = "DOptimal params";
+    let factors = factor_defs_from_json(req_field(val, "factors", ctx)?, ctx)?;
+    let responses = response_defs_from_json(val.get("responses"), ctx)?;
+    let name = opt_str(val, "name", "")?;
+    let model_order_str = opt_str(val, "model_order", "Quadratic")?;
+    let model_order = model_order_from_str(&model_order_str)?;
+    let num_runs = opt_usize(val, "num_runs", 0)?;
+    let center_points = opt_usize(val, "center_points", 0)?;
+    let num_starts = opt_usize(val, "num_starts", 16)?;
+    let randomize = opt_bool(val, "randomize", true)?;
+    let seed = opt_u64_some(val, "seed")?;
+
+    Ok(DOptimalConfig {
+        name,
+        factors,
+        responses,
+        model_order,
+        num_runs,
+        center_points,
+        num_starts,
+        randomize,
+        seed,
+    })
+}
+
+pub fn augment_config_from_json(val: &JsonValue) -> DoeResult<AugmentConfig> {
+    let ctx = "augment_design";
+    let mode_raw = req_str(val, "mode", ctx)?;
+    let mode = match mode_raw.to_ascii_lowercase().as_str() {
+        "foldoverall" | "fold_over_all" | "fold-over-all" => AugmentMode::FoldOverAll,
+        "foldoversingle" | "fold_over_single" | "fold-over-single" => AugmentMode::FoldOverSingle {
+            factor_index: opt_usize(val, "factor_index", 0)?,
+        },
+        "addaxialtoccd" | "add_axial_to_ccd" | "add-axial-to-ccd" => {
+            let alpha = ccd_alpha_from_json(val)?;
+            let center_points = opt_usize(val, "center_points", 2)?;
+            AugmentMode::AddAxialToCcd {
+                alpha,
+                center_points,
+            }
+        }
+        "addcenterpoints" | "add_center_points" | "add-center-points" => {
+            AugmentMode::AddCenterPoints {
+                count: opt_usize(val, "count", 3)?,
+                new_block: opt_bool(val, "new_block", true)?,
+            }
+        }
+        "replicateruns" | "replicate_runs" | "replicate-runs" => AugmentMode::ReplicateRuns {
+            copies: opt_usize(val, "copies", 1)?,
+            new_block: opt_bool(val, "new_block", true)?,
+        },
+        _ => {
+            return Err(DoeError::ParseError(format!(
+                "Unknown AugmentMode '{}'. Expected FoldOverAll, FoldOverSingle, AddAxialToCcd, AddCenterPoints, or ReplicateRuns",
+                mode_raw
+            )));
+        }
+    };
+
+    let randomize_new_runs = opt_bool(val, "randomize_new_runs", true)?;
+    let seed = opt_u64_some(val, "seed")?;
+
+    Ok(AugmentConfig {
+        mode,
+        randomize_new_runs,
+        seed,
+    })
+}
+
+pub fn report_options_from_json(opt_val: Option<&JsonValue>) -> DoeResult<ReportOptions> {
+    let Some(val) = opt_val.filter(|v| !v.is_null()) else {
+        return Ok(ReportOptions::default());
+    };
+    if val.as_object().is_none() {
+        return Err(DoeError::ParseError(
+            "'report_options' must be a JSON object".into(),
+        ));
+    }
+
+    let author = opt_str(val, "author", "")?;
+    let organization = opt_str(val, "organization", "")?;
+    let include_summary = opt_bool(val, "include_summary", true)?;
+    let include_run_table = opt_bool(val, "include_run_table", true)?;
+    let include_anova = opt_bool(val, "include_anova", true)?;
+    let include_equations = opt_bool(val, "include_equations", true)?;
+    let include_alerts = opt_bool(val, "include_alerts", true)?;
+    let include_charts = opt_bool(val, "include_charts", true)?;
+
+    let mut charts = Vec::new();
+    if let Some(charts_val) = val.get("charts").filter(|v| !v.is_null()) {
+        let arr = charts_val.as_array().ok_or_else(|| {
+            DoeError::ParseError("'report_options.charts' must be an array".into())
+        })?;
+        charts.reserve(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let item_ctx = format!("report_options.charts[{}]", i);
+            if item.as_object().is_none() {
+                return Err(DoeError::ParseError(format!(
+                    "{} must be a JSON object",
+                    item_ctx
+                )));
+            }
+            let title = opt_str(item, "title", "")?;
+            let caption = opt_str(item, "caption", "")?;
+            let raw_b64 = req_str(item, "png_base64", &item_ctx)?;
+            let cleaned_b64 = match raw_b64.split_once(";base64,") {
+                Some((_, tail)) => tail,
+                None => raw_b64,
+            };
+            let png_bytes = base64_decode(cleaned_b64).map_err(|e| {
+                DoeError::ParseError(format!(
+                    "Invalid base64 in {}.png_base64: {}",
+                    item_ctx, e
+                ))
+            })?;
+            charts.push(ReportChartImage {
+                title,
+                caption,
+                png_bytes,
+            });
+        }
+    }
+
+    Ok(ReportOptions {
+        author,
+        organization,
+        include_summary,
+        include_run_table,
+        include_anova,
+        include_equations,
+        include_alerts,
+        include_charts,
+        charts,
     })
 }
 
@@ -2061,6 +2255,25 @@ pub fn post_hoc_pair_row_to_json(p: &PostHocPairRow) -> JsonValue {
     ])
 }
 
+pub fn variance_homogeneity_report_to_json(v: &VarianceHomogeneityReport) -> JsonValue {
+    obj(vec![
+        ("num_groups", JsonValue::from(v.num_groups)),
+        ("levene_bf_f", f64_json(v.levene_bf_f)),
+        ("levene_bf_df1", f64_json(v.levene_bf_df1)),
+        ("levene_bf_df2", f64_json(v.levene_bf_df2)),
+        ("levene_bf_p", f64_json(v.levene_bf_p)),
+        ("bartlett_chi2", f64_json(v.bartlett_chi2)),
+        ("bartlett_df", f64_json(v.bartlett_df)),
+        ("bartlett_p", f64_json(v.bartlett_p)),
+        (
+            "equal_variances_assumed",
+            JsonValue::Bool(v.equal_variances_assumed),
+        ),
+        ("message_en", JsonValue::from(v.message_en.as_str())),
+        ("message_th", JsonValue::from(v.message_th.as_str())),
+    ])
+}
+
 pub fn post_hoc_report_to_json(r: &PostHocReport) -> JsonValue {
     obj(vec![
         ("factor_index", JsonValue::from(r.factor_index)),
@@ -2071,6 +2284,14 @@ pub fn post_hoc_report_to_json(r: &PostHocReport) -> JsonValue {
         ("df_res", JsonValue::from(r.df_res)),
         ("ms_res", f64_json(r.ms_res)),
         ("critical_value", f64_json(r.critical_value)),
+        ("control_level", opt_str_json(r.control_level.as_deref())),
+        (
+            "variance_test",
+            r.variance_test
+                .as_ref()
+                .map(variance_homogeneity_report_to_json)
+                .unwrap_or(JsonValue::Null),
+        ),
         (
             "levels",
             JsonValue::Array(

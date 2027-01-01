@@ -7,6 +7,7 @@
  *   - renderSheet(container, ctx)
  *   - renderNotes(container, ctx)
  *   - openImportModal(ctx, opts?)
+ *   - openAugmentModal(ctx, opts?)
  */
 
 import {
@@ -88,6 +89,8 @@ function formatDesignKind(kind) {
   const map = {
     CentralComposite: bi('Central Composite (CCD)', 'Central Composite (CCD)'),
     BoxBehnken: bi('Box-Behnken (BBD)', 'Box-Behnken (BBD)'),
+    DefinitiveScreening: bi('Definitive Screening (DSD)', 'Definitive Screening (DSD)'),
+    DOptimal: bi('D-Optimal Custom', 'D-Optimal (กำหนดเอง)'),
     TwoLevelFactorial: bi('2-Level Factorial (2^k)', 'แฟกทอเรียล 2 ระดับ (2^k)'),
     FractionalFactorial: bi('Fractional Factorial', 'แฟกทอเรียลเศษส่วน'),
     PlackettBurman: bi('Plackett-Burman', 'Plackett-Burman'),
@@ -922,6 +925,729 @@ export function openImportModal(ctx, opts = {}) {
   if (opts?.initialFile) {
     loadFile(opts.initialFile);
   }
+}
+
+/* ==========================================================================
+   Sequential Design Augmentation Modal (Fold-Over, CCD Axial, Centers, Reps)
+   ========================================================================== */
+
+export function openAugmentModal(ctx, opts = {}) {
+  document.querySelectorAll('.luminadoe-augment-modal').forEach((el) => el.remove());
+
+  const design = ctx.state?.design;
+  if (!design || !Array.isArray(design.rows) || design.rows.length === 0) {
+    ctx.toast?.(
+      bi(
+        'Load or create a design with runs before augmenting.',
+        'กรุณาสร้างหรือโหลดแผนการทดลองก่อนขยายแผน'
+      ),
+      'warn'
+    );
+    return;
+  }
+
+  const factors = design.factors || [];
+  const rows = design.rows || [];
+  const activeRows = rows.filter((r) => !r.ignored);
+  const nonCenterActive = activeRows.filter((r) => r.point_type !== 'Center');
+  const numericFactors = factors.filter(isNumericFactor);
+  const kNum = numericFactors.length;
+  const maxBlock = Math.max(1, ...rows.map((r) => Number(r.block) || 1));
+  const nextBlock = maxBlock + 1;
+
+  const eligibleSingleFactors = factors.map((f, idx) => ({
+    idx,
+    factor: f,
+    eligible: isNumericFactor(f) || (Array.isArray(f.levels) && f.levels.length === 2),
+  }));
+  const firstEligibleIdx =
+    eligibleSingleFactors.find((x) => x.eligible)?.idx ?? 0;
+
+  const factRowsCount = activeRows.filter((r) => r.point_type === 'Factorial').length;
+  const nF = factRowsCount > 0 ? factRowsCount : nonCenterActive.length;
+  const existingCenters = activeRows.filter((r) => r.point_type === 'Center').length;
+  const defaultCustomAlpha =
+    nF > 0 ? Number(Math.pow(nF, 0.25).toFixed(4)) : 1.4142;
+
+  const modalState = {
+    mode: nonCenterActive.length > 0 ? 'FoldOverAll' : 'AddCenterPoints',
+    factor_index: firstEligibleIdx,
+    alpha_mode: 'Rotatable',
+    alpha_value: defaultCustomAlpha,
+    center_points: 2,
+    count: 3,
+    copies: 1,
+    new_block: true,
+    randomize_new_runs: true,
+    loading: false,
+    error: '',
+  };
+
+  const AUGMENT_MODES = [
+    {
+      id: 'FoldOverAll',
+      badge: 'Fold-Over',
+      badgeClass: 'badge-primary',
+      titleEn: 'Full Fold-Over (All Factors)',
+      titleTh: 'Fold-Over ทุกปัจจัย (Full Fold-Over)',
+      descEn: 'Reflect all factors into a new block to de-alias Resolution III / IV designs.',
+      descTh: 'กลับเครื่องหมายทุกปัจจัยในบล็อกใหม่ เพื่อแยก Alias ของแผน Res III / IV',
+    },
+    {
+      id: 'FoldOverSingle',
+      badge: 'Single',
+      badgeClass: 'badge-info',
+      titleEn: 'Single-Factor Fold-Over',
+      titleTh: 'Fold-Over เฉพาะปัจจัยเดียว',
+      descEn: 'Flip one selected factor into a new block to clear all 2FIs involving that factor.',
+      descTh: 'กลับเครื่องหมายเฉพาะปัจจัยที่เลือกในบล็อกใหม่ เพื่อแยก 2FI ที่เกี่ยวข้อง',
+    },
+    {
+      id: 'AddAxialToCcd',
+      badge: 'RSM / CCD',
+      badgeClass: 'badge-violet',
+      titleEn: 'Augment to CCD (Add Axial Stars)',
+      titleTh: 'อัปเกรดเป็น CCD (เพิ่มจุดแกน Axial)',
+      descEn: 'Append 2k axial star points + center points in a new block for quadratic curvature.',
+      descTh: 'เพิ่มจุดแกน Axial 2k จุดพร้อมจุดศูนย์กลางในบล็อกใหม่สำหรับโมเดลกำลังสอง',
+    },
+    {
+      id: 'AddCenterPoints',
+      badge: 'Centers',
+      badgeClass: 'badge-good',
+      titleEn: 'Add Center Points',
+      titleTh: 'เพิ่มจุดศูนย์กลาง (Center Points)',
+      descEn: 'Append replicated center runs to test curvature and estimate pure error.',
+      descTh: 'เพิ่มจุดศูนย์กลางเพื่อทดสอบความโค้งและประมาณความคลาดเคลื่อนแท้ (Pure Error)',
+    },
+    {
+      id: 'ReplicateRuns',
+      badge: 'Replicate',
+      badgeClass: 'badge-warn',
+      titleEn: 'Replicate Existing Runs',
+      titleTh: 'ทำซ้ำการทดลองที่มีอยู่ (Replicate)',
+      descEn: 'Append full copy(ies) of all active runs to boost statistical power.',
+      descTh: 'เพิ่มชุดทำซ้ำของการทดลองที่ใช้งานอยู่ทั้งหมดเพื่อเพิ่มอำนาจการทดสอบ (Power)',
+    },
+  ];
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay luminadoe-augment-modal';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+
+  function closeModal() {
+    window.removeEventListener('keydown', onKeyDown);
+    overlay.remove();
+  }
+
+  function onKeyDown(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  }
+  window.addEventListener('keydown', onKeyDown);
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) closeModal();
+  });
+
+  function computePreviewAlpha() {
+    const cp = Math.max(0, Math.round(Number(modalState.center_points) || 0));
+    const totalN = nF + 2 * kNum + existingCenters + cp;
+    switch (modalState.alpha_mode) {
+      case 'FaceCentered':
+        return 1.0;
+      case 'Spherical':
+        return Math.sqrt(Math.max(1, kNum));
+      case 'OrthogonalQuadratic':
+        return nF > 0 ? Math.sqrt(0.5 * (Math.sqrt(nF * totalN) - nF)) : 1.0;
+      case 'Custom': {
+        const v = Number(modalState.alpha_value);
+        return Number.isFinite(v) && v > 0 ? v : NaN;
+      }
+      default:
+        return Math.pow(Math.max(1, nF), 0.25);
+    }
+  }
+
+  function computePreviewInfo() {
+    const curTotal = rows.length;
+    if (activeRows.length === 0) {
+      return {
+        valid: false,
+        added: 0,
+        blockTextEn: `Block ${nextBlock}`,
+        blockTextTh: `บล็อก ${nextBlock}`,
+        reason: bi(
+          'Cannot augment a design with no active (non-ignored) rows.',
+          'ไม่สามารถขยายแผนที่ไม่มีแถวใช้งาน (non-ignored) ได้'
+        ),
+      };
+    }
+
+    switch (modalState.mode) {
+      case 'FoldOverAll': {
+        if (nonCenterActive.length === 0) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              'Full Fold-Over requires at least one non-center active run.',
+              'Full Fold-Over ต้องมีแถวใช้งานที่ไม่ใช่จุดศูนย์กลางอย่างน้อย 1 แถว'
+            ),
+          };
+        }
+        return {
+          valid: true,
+          added: nonCenterActive.length,
+          blockTextEn: `Block ${nextBlock}`,
+          blockTextTh: `บล็อก ${nextBlock}`,
+          extraEn: `Total runs: ${curTotal} → ${curTotal + nonCenterActive.length}.`,
+          extraTh: `จำนวนแถวรวม: ${curTotal} → ${curTotal + nonCenterActive.length} แถว`,
+        };
+      }
+
+      case 'FoldOverSingle': {
+        const chosen = eligibleSingleFactors[Number(modalState.factor_index)];
+        if (!chosen || !chosen.eligible) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              'Select a numeric or 2-level categoric factor to fold over.',
+              'กรุณาเลือกปัจจัยตัวเลขหรือปัจจัยกลุ่ม 2 ระดับ'
+            ),
+          };
+        }
+        if (nonCenterActive.length === 0) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              'Single-Factor Fold-Over requires at least one non-center active run.',
+              'Single-Factor Fold-Over ต้องมีแถวใช้งานที่ไม่ใช่จุดศูนย์กลางอย่างน้อย 1 แถว'
+            ),
+          };
+        }
+        const fLabel = `${chosen.factor.id} (${chosen.factor.name})`;
+        return {
+          valid: true,
+          added: nonCenterActive.length,
+          blockTextEn: `Block ${nextBlock}`,
+          blockTextTh: `บล็อก ${nextBlock}`,
+          extraEn: `Reflects factor ${fLabel} · Total runs: ${curTotal} → ${curTotal + nonCenterActive.length}.`,
+          extraTh: `กลับเครื่องหมายปัจจัย ${fLabel} · รวม ${curTotal} → ${curTotal + nonCenterActive.length} แถว`,
+        };
+      }
+
+      case 'AddAxialToCcd': {
+        if (kNum < 2) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              `Augment to CCD requires at least 2 numeric factors (found ${kNum}).`,
+              `การอัปเกรดเป็น CCD ต้องมีปัจจัยตัวเลขอย่างน้อย 2 ปัจจัย (พบ ${kNum})`
+            ),
+          };
+        }
+        if (nF === 0) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              'Augment to CCD requires at least one non-center active run.',
+              'การอัปเกรดเป็น CCD ต้องมีแถวใช้งานที่ไม่ใช่จุดศูนย์กลางอย่างน้อย 1 แถว'
+            ),
+          };
+        }
+        const alphaVal = computePreviewAlpha();
+        if (!Number.isFinite(alphaVal) || alphaVal <= 0) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              'Custom α must be a positive number.',
+              'ค่า α กำหนดเองต้องเป็นจำนวนบวก'
+            ),
+          };
+        }
+        const cp = Math.max(0, Math.round(Number(modalState.center_points) || 0));
+        const added = 2 * kNum + cp;
+        const upgradesToCcd = kNum === factors.length;
+        return {
+          valid: true,
+          added,
+          blockTextEn: `Block ${nextBlock}`,
+          blockTextTh: `บล็อก ${nextBlock}`,
+          extraEn: `${2 * kNum} axial (α = ${formatNum(alphaVal, 4)}) + ${cp} center${upgradesToCcd ? ' · Upgrades design kind to CCD' : ''} · Total: ${curTotal} → ${curTotal + added}.`,
+          extraTh: `จุดแกน ${2 * kNum} จุด (α = ${formatNum(alphaVal, 4)}) + จุดศูนย์กลาง ${cp}${upgradesToCcd ? ' · อัปเกรดประเภทแผนเป็น CCD' : ''} · รวม ${curTotal} → ${curTotal + added} แถว`,
+        };
+      }
+
+      case 'AddCenterPoints': {
+        if (kNum < 1) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${modalState.new_block ? nextBlock : maxBlock}`,
+            blockTextTh: `บล็อก ${modalState.new_block ? nextBlock : maxBlock}`,
+            reason: bi(
+              'Center points require at least one numeric factor.',
+              'จุดศูนย์กลางต้องมีปัจจัยตัวเลขอย่างน้อย 1 ปัจจัย'
+            ),
+          };
+        }
+        const cnt = Math.round(Number(modalState.count) || 0);
+        if (cnt < 1) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${modalState.new_block ? nextBlock : maxBlock}`,
+            blockTextTh: `บล็อก ${modalState.new_block ? nextBlock : maxBlock}`,
+            reason: bi(
+              'Enter at least 1 center point to add.',
+              'กรุณาระบุจำนวนจุดศูนย์กลางอย่างน้อย 1 จุด'
+            ),
+          };
+        }
+        const blk = modalState.new_block ? nextBlock : maxBlock;
+        return {
+          valid: true,
+          added: cnt,
+          blockTextEn: `Block ${blk}`,
+          blockTextTh: `บล็อก ${blk}`,
+          extraEn: `Total runs: ${curTotal} → ${curTotal + cnt}.`,
+          extraTh: `จำนวนแถวรวม: ${curTotal} → ${curTotal + cnt} แถว`,
+        };
+      }
+
+      case 'ReplicateRuns': {
+        const copies = Math.round(Number(modalState.copies) || 0);
+        if (copies < 1) {
+          return {
+            valid: false,
+            added: 0,
+            blockTextEn: `Block ${nextBlock}`,
+            blockTextTh: `บล็อก ${nextBlock}`,
+            reason: bi(
+              'Specify at least 1 replicate copy.',
+              'กรุณาระบุจำนวนชุดทำซ้ำอย่างน้อย 1 ชุด'
+            ),
+          };
+        }
+        const added = activeRows.length * copies;
+        const blockTextEn = modalState.new_block
+          ? copies === 1
+            ? `Block ${nextBlock}`
+            : `Blocks ${nextBlock}–${nextBlock + copies - 1}`
+          : bi('existing block(s)', 'บล็อกเดิม');
+        const blockTextTh = modalState.new_block
+          ? copies === 1
+            ? `บล็อก ${nextBlock}`
+            : `บล็อก ${nextBlock}–${nextBlock + copies - 1}`
+          : 'บล็อกเดิม';
+        return {
+          valid: true,
+          added,
+          blockTextEn,
+          blockTextTh,
+          extraEn: `${copies} cop${copies === 1 ? 'y' : 'ies'} × ${activeRows.length} active runs · Total: ${curTotal} → ${curTotal + added}.`,
+          extraTh: `${copies} ชุด × ${activeRows.length} แถวที่ใช้งาน · รวม ${curTotal} → ${curTotal + added} แถว`,
+        };
+      }
+
+      default:
+        return { valid: false, added: 0, blockTextEn: '', blockTextTh: '', reason: 'Unknown mode' };
+    }
+  }
+
+  function updatePreviewBanner() {
+    const info = computePreviewInfo();
+    const box = overlay.querySelector('[data-augment-preview]');
+    const submitBtn = overlay.querySelector('[data-action="submit-augment"]');
+    if (submitBtn) {
+      submitBtn.disabled = modalState.loading || !info.valid;
+    }
+    if (!box) return;
+    if (!info.valid) {
+      box.className = 'alert-warning mt-3';
+      box.innerHTML = `
+        <span class="alert-icon">⚠️</span>
+        <div class="alert-content">${escapeHtml(info.reason)}</div>
+      `;
+    } else {
+      box.className = 'alert-info mt-3';
+      box.innerHTML = `
+        <span class="alert-icon">🧬</span>
+        <div class="alert-content">
+          <div style="font-weight:600;">
+            ${escapeHtml(
+              bi(
+                `Preview: +${info.added} new run${info.added === 1 ? '' : 's'} will be appended into ${info.blockTextEn}.`,
+                `ตัวอย่างผลลัพธ์: จะเพิ่ม ${info.added} แถวใหม่ใน${info.blockTextTh}`
+              )
+            )}
+          </div>
+          <div class="text-xs text-muted mt-1">
+            ${escapeHtml(bi(info.extraEn, info.extraTh))}
+            ${escapeHtml(
+              bi(
+                ` All ${rows.length} existing runs & measurements remain untouched.`,
+                ` ข้อมูลเดิมทั้ง ${rows.length} แถวจะไม่ถูกเปลี่ยนแปลง`
+              )
+            )}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  async function handleSubmit() {
+    if (modalState.loading) return;
+    const info = computePreviewInfo();
+    if (!info.valid) {
+      modalState.error = info.reason;
+      renderModal();
+      return;
+    }
+
+    modalState.error = '';
+    modalState.loading = true;
+    renderModal();
+
+    try {
+      const beforeCount = rows.length;
+      const payload = {
+        table: design,
+        mode: modalState.mode,
+        factor_index: Number(modalState.factor_index) || 0,
+        alpha_mode: modalState.alpha_mode,
+        alpha_value: Number(modalState.alpha_value) || 1.41421356,
+        center_points: Math.max(0, Math.round(Number(modalState.center_points) || 0)),
+        count: Math.max(1, Math.round(Number(modalState.count) || 1)),
+        copies: Math.max(1, Math.round(Number(modalState.copies) || 1)),
+        new_block: Boolean(modalState.new_block),
+        randomize_new_runs: Boolean(modalState.randomize_new_runs),
+      };
+
+      const augmented = await api.augmentDesign(payload);
+      const addedRows = (augmented.rows || []).slice(beforeCount);
+      const addedCount = addedRows.length;
+      const addedBlocks = Array.from(
+        new Set(addedRows.map((r) => Number(r.block) || 1))
+      ).sort((a, b) => a - b);
+      const blockStrEn =
+        addedBlocks.length === 1
+          ? `Block ${addedBlocks[0]}`
+          : addedBlocks.length > 1
+            ? `Blocks ${addedBlocks[0]}–${addedBlocks[addedBlocks.length - 1]}`
+            : info.blockTextEn;
+      const blockStrTh =
+        addedBlocks.length === 1
+          ? `บล็อก ${addedBlocks[0]}`
+          : addedBlocks.length > 1
+            ? `บล็อก ${addedBlocks[0]}–${addedBlocks[addedBlocks.length - 1]}`
+            : info.blockTextTh;
+
+      if (typeof opts?.onApply === 'function') {
+        opts.onApply(augmented);
+      } else {
+        pushUndoSnapshot(ctx.state.design);
+        ctx.updateDesign?.((d) => {
+          d.kind = augmented.kind;
+          d.rows = augmented.rows;
+          d.notes = augmented.notes;
+        });
+      }
+
+      closeModal();
+      ctx.toast?.(
+        bi(
+          `Added ${addedCount} augmented runs in ${blockStrEn}`,
+          `เพิ่มการทดลองขยายแผน ${addedCount} แถวใน${blockStrTh}เรียบร้อยแล้ว`
+        ),
+        'good'
+      );
+    } catch (err) {
+      modalState.error = err?.message || String(err);
+      modalState.loading = false;
+      renderModal();
+    }
+  }
+
+  function renderModeOptionsHtml() {
+    switch (modalState.mode) {
+      case 'FoldOverAll':
+        return `
+          <div class="text-xs text-muted">
+            ${escapeHtml(
+              bi(
+                `All ${nonCenterActive.length} non-center active run(s) will be reflected across every numeric & 2-level categoric factor and appended into Block ${nextBlock}.`,
+                `แถวใช้งานที่ไม่ใช่จุดศูนย์กลางทั้ง ${nonCenterActive.length} แถว จะถูกกลับเครื่องหมายทุกปัจจัยและเพิ่มเข้าในบล็อก ${nextBlock}`
+              )
+            )}
+          </div>
+        `;
+
+      case 'FoldOverSingle':
+        return `
+          <div class="form-grid">
+            <div class="form-field" style="grid-column:span 2;">
+              <label class="form-label">${escapeHtml(bi('Factor to Fold Over (Reflect)', 'เลือกปัจจัยที่ต้องการกลับเครื่องหมาย'))}</label>
+              <select class="glass-select" data-aug-field="factor_index">
+                ${eligibleSingleFactors
+                  .map(
+                    ({ idx, factor, eligible }) => `
+                      <option value="${idx}" ${Number(modalState.factor_index) === idx ? 'selected' : ''} ${eligible ? '' : 'disabled'}>
+                        ${escapeHtml(factor.id)}: ${escapeHtml(factor.name)}${
+                          eligible
+                            ? ''
+                            : ` (${escapeHtml(bi('requires numeric or 2-level categoric', 'ต้องเป็นตัวเลขหรือกลุ่ม 2 ระดับ'))})`
+                        }
+                      </option>
+                    `
+                  )
+                  .join('')}
+              </select>
+            </div>
+          </div>
+        `;
+
+      case 'AddAxialToCcd':
+        return `
+          <div class="form-grid">
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(t('wizard.alphaMode'))}</label>
+              <select class="glass-select" data-aug-field="alpha_mode">
+                <option value="Rotatable" ${modalState.alpha_mode === 'Rotatable' ? 'selected' : ''}>${escapeHtml(t('wizard.rotatable'))}</option>
+                <option value="FaceCentered" ${modalState.alpha_mode === 'FaceCentered' ? 'selected' : ''}>${escapeHtml(t('wizard.faceCentered'))}</option>
+                <option value="Spherical" ${modalState.alpha_mode === 'Spherical' ? 'selected' : ''}>${escapeHtml(t('wizard.spherical'))}</option>
+                <option value="OrthogonalQuadratic" ${modalState.alpha_mode === 'OrthogonalQuadratic' ? 'selected' : ''}>${escapeHtml(t('wizard.orthogonalQuadratic'))}</option>
+                <option value="Custom" ${modalState.alpha_mode === 'Custom' ? 'selected' : ''}>${escapeHtml(t('wizard.customAlpha'))}</option>
+              </select>
+            </div>
+            ${
+              modalState.alpha_mode === 'Custom'
+                ? `
+                  <div class="form-field">
+                    <label class="form-label">${escapeHtml(t('wizard.customAlpha'))}</label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0.01"
+                      class="glass-input num"
+                      data-aug-field="alpha_value"
+                      value="${escapeHtml(modalState.alpha_value)}"
+                    />
+                  </div>
+                `
+                : ''
+            }
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(t('wizard.centerPoints'))}</label>
+              <input
+                type="number"
+                min="0"
+                max="20"
+                step="1"
+                class="glass-input num"
+                data-aug-field="center_points"
+                value="${escapeHtml(modalState.center_points)}"
+              />
+              <span class="form-hint">${escapeHtml(
+                bi('Center runs added alongside axial stars in the new block.', 'จุดศูนย์กลางเพิ่มเติมพร้อมจุดแกน Axial ในบล็อกใหม่')
+              )}</span>
+            </div>
+          </div>
+        `;
+
+      case 'AddCenterPoints':
+        return `
+          <div class="form-grid">
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(bi('Number of Center Points', 'จำนวนจุดศูนย์กลางที่เพิ่ม'))}</label>
+              <input
+                type="number"
+                min="1"
+                max="30"
+                step="1"
+                class="glass-input num"
+                data-aug-field="count"
+                value="${escapeHtml(modalState.count)}"
+              />
+            </div>
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(bi('Block Assignment', 'การกำหนดบล็อก'))}</label>
+              <label class="flex items-center gap-2" style="min-height:33px;">
+                <input type="checkbox" data-aug-bool="new_block" ${modalState.new_block ? 'checked' : ''} />
+                <span class="text-xs">${escapeHtml(
+                  bi(`Place in new Block ${nextBlock}`, `ใส่ในบล็อกใหม่ (บล็อก ${nextBlock})`)
+                )}</span>
+              </label>
+            </div>
+          </div>
+        `;
+
+      case 'ReplicateRuns':
+        return `
+          <div class="form-grid">
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(bi('Replicate Copies', 'จำนวนชุดทำซ้ำ (Copies)'))}</label>
+              <input
+                type="number"
+                min="1"
+                max="10"
+                step="1"
+                class="glass-input num"
+                data-aug-field="copies"
+                value="${escapeHtml(modalState.copies)}"
+              />
+            </div>
+            <div class="form-field">
+              <label class="form-label">${escapeHtml(bi('Block Assignment', 'การกำหนดบล็อก'))}</label>
+              <label class="flex items-center gap-2" style="min-height:33px;">
+                <input type="checkbox" data-aug-bool="new_block" ${modalState.new_block ? 'checked' : ''} />
+                <span class="text-xs">${escapeHtml(
+                  bi(`Put each copy in a new Block`, `แยกแต่ละชุดทำซ้ำเป็นบล็อกใหม่`)
+                )}</span>
+              </label>
+            </div>
+          </div>
+        `;
+
+      default:
+        return '';
+    }
+  }
+
+  function renderModal() {
+    const info = computePreviewInfo();
+
+    overlay.innerHTML = `
+      <div class="glass-modal modal-dialog modal-lg">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title">🧬 ${escapeHtml(t('sheet.augmentTitle'))}</h3>
+            <div class="text-xs text-muted">${escapeHtml(t('sheet.augmentDesc'))}</div>
+          </div>
+          <button type="button" class="glass-btn glass-btn-ghost glass-btn-icon" data-action="close" aria-label="${escapeHtml(t('common.close'))}">✕</button>
+        </div>
+
+        <div class="modal-body">
+          ${
+            modalState.error
+              ? `<div class="alert-critical mb-3"><span class="alert-icon">⚠️</span><div class="alert-content">${escapeHtml(modalState.error)}</div></div>`
+              : ''
+          }
+
+          <div class="form-label mb-2">${escapeHtml(bi('Augmentation Strategy', 'เลือกรูปแบบการขยายแผนการทดลอง'))}</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;">
+            ${AUGMENT_MODES.map(
+              (m) => `
+                <button
+                  type="button"
+                  class="glass-card interactive design-type-card ${modalState.mode === m.id ? 'selected' : ''}"
+                  data-augment-mode="${m.id}"
+                  style="text-align:left;padding:10px 12px;gap:4px;"
+                >
+                  <div class="flex items-center justify-between gap-2 w-full">
+                    <span style="font-weight:700;font-size:var(--text-xs);color:var(--text-primary);">
+                      ${escapeHtml(bi(m.titleEn, m.titleTh))}
+                    </span>
+                    <span class="glass-badge ${m.badgeClass}">${escapeHtml(m.badge)}</span>
+                  </div>
+                  <span class="text-xs text-muted" style="line-height:1.35;">
+                    ${escapeHtml(bi(m.descEn, m.descTh))}
+                  </span>
+                </button>
+              `
+            ).join('')}
+          </div>
+
+          <div class="glass-card p-3 mt-3 flex-col gap-3">
+            ${renderModeOptionsHtml()}
+            <div style="border-top:1px solid var(--glass-border-base);padding-top:10px;">
+              <label class="flex items-center gap-2 text-xs" style="cursor:pointer;">
+                <input type="checkbox" data-aug-bool="randomize_new_runs" ${modalState.randomize_new_runs ? 'checked' : ''} />
+                <span>${escapeHtml(
+                  bi(
+                    'Randomize New Runs (shuffles run order of appended rows only; existing runs stay fixed)',
+                    'สุ่มลำดับแถวการทดลองใหม่ (สุ่มเฉพาะแถวที่เพิ่มใหม่ ไม่กระทบแถวเดิม)'
+                  )
+                )}</span>
+              </label>
+            </div>
+          </div>
+
+          <div data-augment-preview></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="glass-btn" data-action="close">${escapeHtml(t('common.cancel'))}</button>
+          <button type="button" class="glass-btn-primary" data-action="submit-augment" ${modalState.loading || !info.valid ? 'disabled' : ''}>
+            ${modalState.loading ? '<span class="loading-spinner"></span>' : '<span>🧬</span>'}
+            <span>${escapeHtml(modalState.loading ? t('common.loading') : t('sheet.augmentTitle'))}</span>
+          </button>
+        </div>
+      </div>
+    `;
+
+    updatePreviewBanner();
+
+    overlay.querySelectorAll('[data-action="close"]').forEach((btn) =>
+      btn.addEventListener('click', closeModal)
+    );
+    overlay.querySelector('[data-action="submit-augment"]')?.addEventListener('click', handleSubmit);
+
+    overlay.querySelectorAll('[data-augment-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-augment-mode');
+        if (nextMode && nextMode !== modalState.mode) {
+          modalState.mode = nextMode;
+          modalState.error = '';
+          renderModal();
+        }
+      });
+    });
+
+    overlay.querySelectorAll('[data-aug-field]').forEach((el) => {
+      const key = el.getAttribute('data-aug-field');
+      const evtName = el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evtName, (e) => {
+        modalState[key] = el.type === 'number' ? Number(e.target.value) : e.target.value;
+        if (key === 'alpha_mode') {
+          renderModal();
+        } else {
+          updatePreviewBanner();
+        }
+      });
+    });
+
+    overlay.querySelectorAll('[data-aug-bool]').forEach((el) => {
+      const key = el.getAttribute('data-aug-bool');
+      el.addEventListener('change', (e) => {
+        modalState[key] = e.target.checked;
+        updatePreviewBanner();
+      });
+    });
+  }
+
+  document.body.appendChild(overlay);
+  renderModal();
 }
 
 /* ==========================================================================
@@ -2156,6 +2882,16 @@ export function renderSheet(container, ctx) {
               ${escapeHtml(t('sheet.addRow'))}
             </button>
 
+            <button
+              type="button"
+              class="glass-btn glass-btn-sm glass-btn-primary"
+              data-action="augment-design"
+              title="${escapeHtml(t('sheet.augmentDesc'))}"
+            >
+              <span>🧬</span>
+              <span>${escapeHtml(t('sheet.augment'))}</span>
+            </button>
+
             <button type="button" class="glass-btn glass-btn-sm" data-action="undo" ${undoStack.length ? '' : 'disabled'} title="Ctrl+Z">
               <span>↩</span>
               <span>${escapeHtml(bi('Undo', 'เลิกทำ'))}</span>
@@ -2302,6 +3038,18 @@ export function renderSheet(container, ctx) {
       });
     });
     ctx.toast?.(bi('Added new custom run row.', 'เพิ่มแถวการทดลองใหม่แล้ว'), 'good');
+  });
+
+  container.querySelector('[data-action="augment-design"]')?.addEventListener('click', () => {
+    openAugmentModal(ctx, {
+      onApply(augmented) {
+        commitStructuralEdit((d) => {
+          d.kind = augmented.kind;
+          d.rows = augmented.rows;
+          d.notes = augmented.notes;
+        });
+      },
+    });
   });
 
   undoBtn?.addEventListener('click', applyUndo);
@@ -2630,7 +3378,7 @@ export function renderNotes(container, ctx) {
         <div class="scientific-surface">
           <div class="scientific-surface-header">
             <h3 class="scientific-surface-title">${escapeHtml(t('notes.designSummary'))}</h3>
-            <span class="glass-badge badge-primary">${escapeHtml(design.kind)}</span>
+            <span class="glass-badge badge-primary">${escapeHtml(formatDesignKind(design.kind))}</span>
           </div>
           <div class="scientific-surface-body flex-col gap-3">
             <div>

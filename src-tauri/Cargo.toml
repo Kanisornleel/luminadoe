@@ -1,6 +1,6 @@
 [package]
 name = "luminadoe"
-version = "0.1.3"
+version = "0.2.0"
 description = "LuminaDOE — Native Windows DOE, ANOVA and Response Surface Studio"
 authors = ["LuminaDOE Contributors"]
 license = "MIT"

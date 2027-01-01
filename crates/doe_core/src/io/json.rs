@@ -1527,6 +1527,8 @@ fn design_kind_from_str(s: &str) -> DoeResult<DesignKind> {
         "GeneralFactorial" => Ok(DesignKind::GeneralFactorial),
         "CentralComposite" => Ok(DesignKind::CentralComposite),
         "BoxBehnken" => Ok(DesignKind::BoxBehnken),
+        "DefinitiveScreening" => Ok(DesignKind::DefinitiveScreening),
+        "DOptimal" => Ok(DesignKind::DOptimal),
         "HistoricalData" => Ok(DesignKind::HistoricalData),
         _ => Err(DoeError::ParseError(format!("Unknown DesignKind '{}'", s))),
     }
@@ -2536,5 +2538,29 @@ mod tests {
                 "parse_json vs std::parse bit mismatch for '{s}'"
             );
         }
+    }
+
+    #[test]
+    fn doex_roundtrip_dsd_and_d_optimal() {
+        let dsd = crate::designs::samples::dsd_bioprocess_screening();
+        let json_dsd = save_doex_string(&dsd, &[]);
+        let proj_dsd = load_doex_string(&json_dsd).expect("import DSD .doex");
+        assert_eq!(proj_dsd.design.kind, DesignKind::DefinitiveScreening);
+        assert_eq!(proj_dsd.design, dsd);
+
+        let dopt_cfg = crate::designs::DOptimalConfig::new(
+            vec![
+                FactorDef::numeric("A", "Temp", "C", 20.0, 80.0),
+                FactorDef::numeric("B", "Time", "min", 5.0, 25.0),
+            ],
+            vec![ResponseDef::new("R1", "Yield", "%")],
+            crate::types::ModelOrder::Quadratic,
+            9,
+        );
+        let dopt = crate::designs::generate_d_optimal(&dopt_cfg).expect("generate DOptimal");
+        let json_dopt = save_doex_string(&dopt, &[]);
+        let proj_dopt = load_doex_string(&json_dopt).expect("import DOptimal .doex");
+        assert_eq!(proj_dopt.design.kind, DesignKind::DOptimal);
+        assert_eq!(proj_dopt.design, dopt);
     }
 }

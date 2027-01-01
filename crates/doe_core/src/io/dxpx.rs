@@ -658,6 +658,18 @@ fn parse_design_kind(raw: &str) -> Option<DesignKind> {
         || lower == "bbd"
     {
         Some(DesignKind::BoxBehnken)
+    } else if lower.contains("definitive")
+        || lower.contains("definitivescreening")
+        || lower == "dsd"
+        || lower.contains(" dsd")
+    {
+        Some(DesignKind::DefinitiveScreening)
+    } else if lower.contains("d-optimal")
+        || lower.contains("doptimal")
+        || lower.contains("d optimal")
+        || lower.contains("optimal")
+    {
+        Some(DesignKind::DOptimal)
     } else if lower.contains("plackett") || lower.contains("burman") {
         Some(DesignKind::PlackettBurman)
     } else if lower.contains("fractional") {
@@ -678,7 +690,6 @@ fn parse_design_kind(raw: &str) -> Option<DesignKind> {
         Some(DesignKind::TwoLevelFactorial)
     } else if lower.contains("historical")
         || lower.contains("custom")
-        || lower.contains("optimal")
         || lower.contains("user-defined")
     {
         Some(DesignKind::HistoricalData)
@@ -2058,5 +2069,28 @@ mod tests {
         assert_eq!(t2.rows.len(), 2);
         assert_eq!(t2.rows[1].factors, vec![FactorValue::Numeric(10.0)]);
         assert_eq!(t2.rows[1].responses, vec![Some(25.0)]);
+    }
+
+    #[test]
+    fn parse_design_kind_dsd_and_d_optimal() {
+        assert_eq!(
+            parse_design_kind("Definitive Screening"),
+            Some(DesignKind::DefinitiveScreening)
+        );
+        assert_eq!(
+            parse_design_kind("DefinitiveScreening"),
+            Some(DesignKind::DefinitiveScreening)
+        );
+        assert_eq!(parse_design_kind("DSD"), Some(DesignKind::DefinitiveScreening));
+        assert_eq!(parse_design_kind("D-Optimal"), Some(DesignKind::DOptimal));
+        assert_eq!(parse_design_kind("DOptimal"), Some(DesignKind::DOptimal));
+        assert_eq!(
+            parse_design_kind("Optimal (Custom)"),
+            Some(DesignKind::DOptimal)
+        );
+        assert_eq!(
+            parse_design_kind("Historical Data"),
+            Some(DesignKind::HistoricalData)
+        );
     }
 }

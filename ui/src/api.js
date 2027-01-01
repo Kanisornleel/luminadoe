@@ -329,13 +329,17 @@ export const api = {
     return res;
   },
 
-  // 3-4. Design generation & model term generation
+  // 3-4. Design generation, sequential augmentation & model term generation
   generateDesign(kindOrPayload, params) {
     const payload =
       typeof kindOrPayload === 'string'
         ? { kind: kindOrPayload, params: params || {} }
         : kindOrPayload;
     return invoke('generate_design', payload);
+  },
+
+  augmentDesign(payload, opts) {
+    return invoke('augment_design', payload, opts);
   },
 
   generateTerms(factorsOrPayload, orderOrOpts, opts) {

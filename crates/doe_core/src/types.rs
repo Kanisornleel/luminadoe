@@ -9,6 +9,8 @@ pub enum DesignKind {
     GeneralFactorial,
     CentralComposite,
     BoxBehnken,
+    DefinitiveScreening,
+    DOptimal,
     HistoricalData,
 }
 
@@ -21,6 +23,8 @@ impl DesignKind {
             DesignKind::GeneralFactorial => "GeneralFactorial",
             DesignKind::CentralComposite => "CentralComposite",
             DesignKind::BoxBehnken => "BoxBehnken",
+            DesignKind::DefinitiveScreening => "DefinitiveScreening",
+            DesignKind::DOptimal => "DOptimal",
             DesignKind::HistoricalData => "HistoricalData",
         }
     }

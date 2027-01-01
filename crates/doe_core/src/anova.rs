@@ -12,7 +12,8 @@ use crate::math::linalg::{
     Matrix, OlsSolution,
 };
 use crate::math::stats::{
-    f_sf, norm_inv, studentized_range_inv, studentized_range_sf, t_inv, t_two_tailed_p,
+    chi2_sf, f_sf, ln_gamma, norm_cdf, norm_inv, norm_pdf, studentized_range_inv,
+    studentized_range_sf, t_inv, t_two_tailed_p,
 };
 use crate::transform::{transform_lhs_label, transform_vector};
 use crate::types::{
@@ -285,6 +286,24 @@ pub enum PostHocMethod {
     TukeyHsd,
     FisherLsd,
     Bonferroni,
+    Dunnett,
+    GamesHowell,
+}
+
+/// Homogeneity of variance diagnostics (Brown-Forsythe median-centered Levene's test & Bartlett's test).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VarianceHomogeneityReport {
+    pub num_groups: usize,
+    pub levene_bf_f: f64,
+    pub levene_bf_df1: f64,
+    pub levene_bf_df2: f64,
+    pub levene_bf_p: f64,
+    pub bartlett_chi2: f64,
+    pub bartlett_df: f64,
+    pub bartlett_p: f64,
+    pub equal_variances_assumed: bool,
+    pub message_en: String,
+    pub message_th: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +345,8 @@ pub struct PostHocReport {
     pub critical_value: f64,
     pub levels: Vec<PostHocLevelSummary>,
     pub pairs: Vec<PostHocPairRow>,
+    pub variance_test: Option<VarianceHomogeneityReport>,
+    pub control_level: Option<String>,
 }
 
 // ============================================================================
@@ -3115,13 +3136,398 @@ fn compute_compact_letter_display(means: &[f64], sig_matrix: &[Vec<bool>]) -> Ve
     out
 }
 
-/// Perform Tukey HSD (Tukey-Kramer), Fisher LSD, or Bonferroni pairwise comparisons
-/// for a categoric factor in the design, including Compact Letter Display grouping letters.
+fn median_slice(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return f64::NAN;
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
+fn sample_variance(vals: &[f64]) -> f64 {
+    let n = vals.len();
+    if n < 2 {
+        return f64::NAN;
+    }
+    let m = mean(vals);
+    let ss: f64 = vals.iter().map(|&v| (v - m).powi(2)).sum();
+    ss / (n - 1) as f64
+}
+
+fn welch_satterthwaite_df(var_a: f64, n_a: usize, var_b: f64, n_b: usize) -> f64 {
+    let va = var_a / n_a as f64;
+    let vb = var_b / n_b as f64;
+    let v_sum = va + vb;
+    if v_sum <= EPS_ZERO {
+        return (n_a + n_b).saturating_sub(2) as f64;
+    }
+    let denom = (va * va) / (n_a - 1) as f64 + (vb * vb) / (n_b - 1) as f64;
+    if denom <= EPS_ZERO {
+        return (n_a + n_b).saturating_sub(2) as f64;
+    }
+    (v_sum * v_sum) / denom
+}
+
+/// Compute Brown-Forsythe (median-centered Levene's) Test and Bartlett's Test
+/// for homogeneity of variance across groups with at least 2 observations each.
+/// Returns `None` if fewer than 2 groups have `>= 2` observations.
+pub fn compute_variance_homogeneity(
+    groups: &[&[f64]],
+    alpha: f64,
+) -> Option<VarianceHomogeneityReport> {
+    let valid: Vec<&[f64]> = groups.iter().copied().filter(|g| g.len() >= 2).collect();
+    let k = valid.len();
+    if k < 2 {
+        return None;
+    }
+    let n_total: usize = valid.iter().map(|g| g.len()).sum();
+    if n_total <= k {
+        return None;
+    }
+
+    let df1 = (k - 1) as f64;
+    let df2 = (n_total - k) as f64;
+
+    // 1. Brown-Forsythe Levene's test: One-Way ANOVA on z_{gj} = |y_{gj} - median_g|
+    let mut z_groups: Vec<Vec<f64>> = Vec::with_capacity(k);
+    let mut z_means: Vec<f64> = Vec::with_capacity(k);
+    let mut z_grand_sum = 0.0;
+    for g in &valid {
+        let med = median_slice(g);
+        let z: Vec<f64> = g.iter().map(|&y| (y - med).abs()).collect();
+        let zm = mean(&z);
+        z_grand_sum += z.iter().sum::<f64>();
+        z_means.push(zm);
+        z_groups.push(z);
+    }
+    let z_grand = z_grand_sum / n_total as f64;
+
+    let mut ss_between = 0.0;
+    let mut ss_within = 0.0;
+    for (z, &zm) in z_groups.iter().zip(z_means.iter()) {
+        let d_b = zm - z_grand;
+        ss_between += z.len() as f64 * d_b * d_b;
+        for &zij in z {
+            let d_w = zij - zm;
+            ss_within += d_w * d_w;
+        }
+    }
+
+    let (levene_bf_f, levene_bf_p) = if ss_within <= EPS_ZERO {
+        if ss_between <= 1e-24 {
+            (0.0, 1.0)
+        } else {
+            (f64::INFINITY, 0.0)
+        }
+    } else {
+        let f_val = ((df2 / df1) * (ss_between / ss_within)).max(0.0);
+        (f_val, f_sf(f_val, df1, df2))
+    };
+
+    // 2. Bartlett's test for homogeneity of variance
+    let mut ss_pooled_num = 0.0;
+    let mut sum_inv_df = 0.0;
+    let mut group_vars: Vec<(f64, f64)> = Vec::with_capacity(k);
+    let mut any_zero_var = false;
+    for g in &valid {
+        let m = mean(g);
+        let ss_g: f64 = g.iter().map(|&y| (y - m).powi(2)).sum();
+        let df_g = (g.len() - 1) as f64;
+        let s2_g = ss_g / df_g;
+        if s2_g <= EPS_ZERO {
+            any_zero_var = true;
+        }
+        ss_pooled_num += ss_g;
+        sum_inv_df += 1.0 / df_g;
+        group_vars.push((df_g, s2_g));
+    }
+    let s2_pooled = ss_pooled_num / df2;
+    let bartlett_df = df1;
+    let (bartlett_chi2, bartlett_p) = if s2_pooled <= EPS_ZERO {
+        (0.0, 1.0)
+    } else if any_zero_var {
+        (f64::INFINITY, 0.0)
+    } else {
+        let sum_df_ln_s2: f64 = group_vars
+            .iter()
+            .map(|&(df_g, s2_g)| df_g * s2_g.ln())
+            .sum();
+        let m_stat = df2 * s2_pooled.ln() - sum_df_ln_s2;
+        let c_corr = 1.0 + (1.0 / (3.0 * bartlett_df)) * (sum_inv_df - 1.0 / df2);
+        let b_stat = (m_stat / c_corr).max(0.0);
+        (b_stat, chi2_sf(b_stat, bartlett_df))
+    };
+
+    let equal_variances_assumed = levene_bf_p.is_nan() || levene_bf_p >= alpha;
+    let f_str = if levene_bf_f.is_finite() {
+        format!("{:.3}", levene_bf_f)
+    } else {
+        "∞".to_string()
+    };
+    let b_str = if bartlett_chi2.is_finite() {
+        format!("{:.3}", bartlett_chi2)
+    } else {
+        "∞".to_string()
+    };
+    let (message_en, message_th) = if equal_variances_assumed {
+        (
+            format!(
+                "Equal variances assumed (Brown-Forsythe Levene F = {}, p = {:.4}; Bartlett χ² = {}, p = {:.4}). Standard pooled-variance post-hoc tests (Tukey HSD, Dunnett) are appropriate.",
+                f_str, levene_bf_p, b_str, bartlett_p
+            ),
+            format!(
+                "ความแปรปรวนของแต่ละกลุ่มไม่แตกต่างกันอย่างมีนัยสำคัญ (Brown-Forsythe Levene F = {}, p = {:.4}; Bartlett χ² = {}, p = {:.4}) เหมาะสมกับการทดสอบแบบความแปรปรวนเท่ากัน (Tukey HSD, Dunnett)",
+                f_str, levene_bf_p, b_str, bartlett_p
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Unequal variances detected (Brown-Forsythe Levene F = {}, p = {:.4} < {:.3}; Bartlett χ² = {}, p = {:.4}). Recommend Games-Howell post-hoc test.",
+                f_str, levene_bf_p, alpha, b_str, bartlett_p
+            ),
+            format!(
+                "ตรวจพบความแปรปรวนไม่เท่ากันระหว่างกลุ่ม (Brown-Forsythe Levene F = {}, p = {:.4} < {:.3}; Bartlett χ² = {}, p = {:.4}) แนะนำให้ใช้การทดสอบ Games-Howell",
+                f_str, levene_bf_p, alpha, b_str, bartlett_p
+            ),
+        )
+    };
+
+    Some(VarianceHomogeneityReport {
+        num_groups: k,
+        levene_bf_f,
+        levene_bf_df1: df1,
+        levene_bf_df2: df2,
+        levene_bf_p,
+        bartlett_chi2,
+        bartlett_df,
+        bartlett_p,
+        equal_variances_assumed,
+        message_en,
+        message_th,
+    })
+}
+
+/// 32-point Gauss-Legendre positive nodes and weights on [-1, 1] for Dunnett's multivariate-t integral.
+const DUNNETT_GL32_X: [f64; 16] = [
+    0.048307665687738316,
+    0.14447196158279649,
+    0.23928736225213707,
+    0.33186860228212765,
+    0.42135127613063535,
+    0.50689990893222939,
+    0.58771575724076233,
+    0.66304426693021520,
+    0.73218211874028968,
+    0.79448379596794241,
+    0.84936761373256997,
+    0.89632115576605212,
+    0.93490607593773969,
+    0.96476225558750643,
+    0.98561151154526834,
+    0.99726386184948156,
+];
+
+const DUNNETT_GL32_W: [f64; 16] = [
+    0.096540088514727801,
+    0.095638720079274859,
+    0.093844399080804565,
+    0.091173878695763885,
+    0.087652093004403811,
+    0.083311924226946755,
+    0.078193895787070306,
+    0.072345794108848506,
+    0.065822222776361847,
+    0.058684093478535547,
+    0.050998059262376176,
+    0.042835898022226680,
+    0.034273862913021433,
+    0.025392065309262059,
+    0.016274394730905671,
+    0.0070186100094700966,
+];
+
+/// Exact two-sided Dunnett multivariate-t CDF:
+/// `P(max_{1 <= i <= m} |T_i| <= d)` with product-correlation structure
+/// `Corr(T_i, T_j) = sqrt(rho_i * rho_j)` (`rho_i = n_i / (n_i + n_0)`) and `df` degrees of freedom.
+fn dunnett_two_sided_cdf(d: f64, rhos: &[f64], df: f64) -> f64 {
+    if d <= 0.0 {
+        return 0.0;
+    }
+    if rhos.is_empty() || !d.is_finite() {
+        return 1.0;
+    }
+    if df <= 0.0 || (df.is_nan()) {
+        return f64::NAN;
+    }
+    if rhos.len() == 1 && df.is_finite() {
+        return (1.0 - t_two_tailed_p(d, df)).clamp(0.0, 1.0);
+    }
+
+    let m = rhos.len();
+    let mut sqrt_rhos = Vec::with_capacity(m);
+    let mut inv_sqrt_1m = Vec::with_capacity(m);
+    for &r in rhos {
+        let rc = r.clamp(1e-12, 1.0 - 1e-12);
+        sqrt_rhos.push(rc.sqrt());
+        inv_sqrt_1m.push(1.0 / (1.0 - rc).sqrt());
+    }
+
+    // Inner integrand is an even function of z: integrate over z in [0, 8.5] and double.
+    // Composite 32-pt GL on [0, 4.0] + [4.0, 8.5] gives 64 positive nodes (128 symmetric points).
+    let mut z_nodes: Vec<(f64, f64)> = Vec::with_capacity(64);
+    for &(lo, hi) in &[(0.0_f64, 4.0_f64), (4.0_f64, 8.5_f64)] {
+        let mid = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo);
+        for i in 0..16 {
+            let dx = half * DUNNETT_GL32_X[i];
+            let w = 2.0 * half * DUNNETT_GL32_W[i];
+            let z1 = mid - dx;
+            let z2 = mid + dx;
+            z_nodes.push((z1, w * norm_pdf(z1)));
+            z_nodes.push((z2, w * norm_pdf(z2)));
+        }
+    }
+
+    let eval_normal = |c: f64| -> f64 {
+        let mut total = 0.0;
+        for &(z, w_phi) in &z_nodes {
+            let mut prod = 1.0;
+            for j in 0..m {
+                let shift = sqrt_rhos[j] * z;
+                let scale = inv_sqrt_1m[j];
+                let u = (c + shift) * scale;
+                let l = (-c + shift) * scale;
+                // Avoid catastrophic right-tail cancellation when both u > l > 0.
+                let p_j = if l > 0.0 {
+                    (norm_cdf(-l) - norm_cdf(-u)).max(0.0)
+                } else {
+                    (norm_cdf(u) - norm_cdf(l)).max(0.0)
+                };
+                prod *= p_j;
+                if prod == 0.0 {
+                    break;
+                }
+            }
+            total += w_phi * prod;
+        }
+        total.clamp(0.0, 1.0)
+    };
+
+    if !df.is_finite() || df > 5000.0 {
+        return eval_normal(d);
+    }
+
+    // Outer integral over chi_df variable x = sqrt(df) * s using log-density for large-df stability.
+    let half_df = 0.5 * df;
+    let ln_const = (1.0 - half_df) * 2.0_f64.ln() - ln_gamma(half_df);
+    let mode = (df - 1.0).max(0.0).sqrt();
+    let a = (mode - 8.5).max(0.0);
+    let b = mode + 8.5;
+    let inv_sqrt_df = 1.0 / df.sqrt();
+
+    let eval_chi_interval = |lo: f64, hi: f64| -> f64 {
+        let mid = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo);
+        let mut sum = 0.0;
+        for i in 0..16 {
+            let dx = half * DUNNETT_GL32_X[i];
+            for &x in &[mid - dx, mid + dx] {
+                if x <= 0.0 {
+                    continue;
+                }
+                let ln_fx = ln_const + (df - 1.0) * x.ln() - 0.5 * x * x;
+                if ln_fx > -60.0 {
+                    let s = x * inv_sqrt_df;
+                    sum += DUNNETT_GL32_W[i] * ln_fx.exp() * eval_normal(d * s);
+                }
+            }
+        }
+        half * sum
+    };
+
+    let total = if a < mode && mode < b {
+        eval_chi_interval(a, mode) + eval_chi_interval(mode, b)
+    } else {
+        eval_chi_interval(a, b)
+    };
+    total.clamp(0.0, 1.0)
+}
+
+/// Exact two-sided Dunnett p-value `P(max_i |T_i| >= d)`.
+fn dunnett_two_sided_sf(d: f64, rhos: &[f64], df: f64) -> f64 {
+    if !d.is_finite() {
+        return if d.is_sign_positive() { 0.0 } else { 1.0 };
+    }
+    if d <= 0.0 {
+        return 1.0;
+    }
+    (1.0 - dunnett_two_sided_cdf(d, rhos, df)).clamp(0.0, 1.0)
+}
+
+/// Exact two-sided Dunnett critical value `d_{1 - alpha}` via safeguarded bisection
+/// within the guaranteed bracket `[t(1 - alpha/2, df), t(1 - alpha/(2m), df)]`.
+fn dunnett_two_sided_inv(prob: f64, rhos: &[f64], df: f64) -> f64 {
+    if prob <= 0.0 {
+        return 0.0;
+    }
+    if prob >= 1.0 {
+        return f64::INFINITY;
+    }
+    let m = rhos.len();
+    if m <= 1 {
+        return t_inv(0.5 * (1.0 + prob), df);
+    }
+    let alpha = 1.0 - prob;
+    let mut lo = t_inv(1.0 - 0.5 * alpha, df).max(0.0);
+    let mut hi = t_inv(1.0 - alpha / (2.0 * m as f64), df);
+    while dunnett_two_sided_cdf(lo, rhos, df) > prob && lo > 0.0 {
+        lo *= 0.5;
+    }
+    while dunnett_two_sided_cdf(hi, rhos, df) < prob && hi < 500.0 {
+        hi *= 1.5;
+    }
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let c = dunnett_two_sided_cdf(mid, rhos, df);
+        if (c - prob).abs() < 1e-9 || (hi - lo) < 1e-7 {
+            return mid;
+        }
+        if c < prob {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Perform Tukey HSD (Tukey-Kramer), Fisher LSD, Bonferroni, Dunnett (vs. first level),
+/// or Games-Howell post-hoc comparisons for a categoric factor in the design,
+/// including homogeneity of variance diagnostics and Compact Letter Display grouping letters.
 pub fn compute_post_hoc(
     table: &DesignTable,
     config: &AnalysisConfig,
     factor_index: usize,
     method: PostHocMethod,
+) -> DoeResult<PostHocReport> {
+    compute_post_hoc_with_control(table, config, factor_index, method, None)
+}
+
+/// Perform post-hoc multiple comparisons for a categoric factor with an optional
+/// explicit `control_level` (used by `PostHocMethod::Dunnett`; defaults to the first active level).
+pub fn compute_post_hoc_with_control(
+    table: &DesignTable,
+    config: &AnalysisConfig,
+    factor_index: usize,
+    method: PostHocMethod,
+    control_level: Option<&str>,
 ) -> DoeResult<PostHocReport> {
     if config.response_index >= table.responses.len() {
         return Err(DoeError::InvalidInput(format!(
@@ -3208,6 +3614,39 @@ pub fn compute_post_hoc(
         )));
     }
 
+    // Variance homogeneity tests (Brown-Forsythe Levene's & Bartlett's)
+    let group_slices: Vec<&[f64]> = present_levels
+        .iter()
+        .map(|(_, _, vals)| vals.as_slice())
+        .collect();
+    let variance_test = compute_variance_homogeneity(&group_slices, config.alpha);
+
+    if method == PostHocMethod::GamesHowell && present_levels.iter().any(|(_, _, v)| v.len() < 2) {
+        return Err(DoeError::InsufficientData(format!(
+            "Games-Howell test requires at least 2 observations per level of factor '{}'",
+            factor.name
+        )));
+    }
+
+    let dunnett_ctrl_idx = if method == PostHocMethod::Dunnett {
+        let idx = if let Some(ctrl_name) = control_level {
+            present_levels
+                .iter()
+                .position(|(_, name, _)| name == ctrl_name)
+                .ok_or_else(|| {
+                    DoeError::InvalidInput(format!(
+                        "Control level '{}' not found among active levels of factor '{}'",
+                        ctrl_name, factor.name
+                    ))
+                })?
+        } else {
+            0
+        };
+        Some(idx)
+    } else {
+        None
+    };
+
     // Check whether this factor's main effect is in the fitted model and non-aliased
     let main_term = ModelTerm::main(factor_index);
     let main_term_idx = config.terms.iter().position(|t| *t == main_term);
@@ -3232,12 +3671,15 @@ pub fn compute_post_hoc(
     let mut obs_means: Vec<f64> = Vec::with_capacity(k);
     let mut level_ses: Vec<f64> = Vec::with_capacity(k);
     let mut level_ns: Vec<usize> = Vec::with_capacity(k);
+    let mut group_vars: Vec<f64> = Vec::with_capacity(k);
 
     for (_, lv_name, vals) in &present_levels {
         let n_i = vals.len();
         let obs_m = mean(vals);
+        let var_i = sample_variance(vals);
         obs_means.push(obs_m);
         level_ns.push(n_i);
+        group_vars.push(var_i);
 
         if use_model_lsm {
             let enc_f = encode_factor_value(factor, &FactorValue::Categoric(lv_name.clone()))?;
@@ -3262,11 +3704,19 @@ pub fn compute_post_hoc(
                 .sum();
             let v_i = sol.xtx_pinv.quad_form(&x_vec)?.max(0.0);
             ls_means.push(mu);
-            level_ses.push((sol.ms_res * v_i).sqrt());
+            if method == PostHocMethod::GamesHowell {
+                level_ses.push((var_i / n_i as f64).sqrt());
+            } else {
+                level_ses.push((sol.ms_res * v_i).sqrt());
+            }
             level_x_vecs.push(x_vec);
         } else {
             ls_means.push(obs_m);
-            level_ses.push((sol.ms_res / n_i as f64).sqrt());
+            if method == PostHocMethod::GamesHowell {
+                level_ses.push((var_i / n_i as f64).sqrt());
+            } else {
+                level_ses.push((sol.ms_res / n_i as f64).sqrt());
+            }
             level_x_vecs.push(Vec::new());
         }
     }
@@ -3277,101 +3727,244 @@ pub fn compute_post_hoc(
     let alpha = config.alpha;
     let num_pairs = k * (k - 1) / 2;
 
-    let t_ci_level = t_inv(1.0 - 0.5 * alpha, df_f);
-    let critical_value = match method {
-        PostHocMethod::TukeyHsd => studentized_range_inv(1.0 - alpha, k, df_f),
-        PostHocMethod::FisherLsd => t_inv(1.0 - 0.5 * alpha, df_f),
-        PostHocMethod::Bonferroni => t_inv(1.0 - alpha / (2.0 * num_pairs as f64), df_f),
+    let contrast_se = |i: usize, j: usize| -> DoeResult<f64> {
+        let v_ij = if use_model_lsm {
+            let d_ij: Vec<f64> = level_x_vecs[i]
+                .iter()
+                .zip(level_x_vecs[j].iter())
+                .map(|(a, b)| a - b)
+                .collect();
+            sol.xtx_pinv.quad_form(&d_ij)?.max(0.0)
+        } else {
+            1.0 / level_ns[i] as f64 + 1.0 / level_ns[j] as f64
+        };
+        Ok((ms_res * v_ij).sqrt())
     };
 
-    let mut pairs = Vec::with_capacity(num_pairs);
-    let mut sig_matrix = vec![vec![false; k]; k];
+    let (critical_value, pairs, letters, control_level_out) = match method {
+        PostHocMethod::Dunnett => {
+            let ctrl_idx = dunnett_ctrl_idx.unwrap();
+            let ctrl_name = present_levels[ctrl_idx].1.clone();
+            let n_ctrl = level_ns[ctrl_idx] as f64;
+            let rhos: Vec<f64> = (0..k)
+                .filter(|&i| i != ctrl_idx)
+                .map(|i| {
+                    let ni = level_ns[i] as f64;
+                    ni / (ni + n_ctrl)
+                })
+                .collect();
+            let d_crit = dunnett_two_sided_inv(1.0 - alpha, &rhos, df_f);
 
-    for i in 0..k {
-        for j in (i + 1)..k {
-            let diff = ls_means[i] - ls_means[j];
-            let abs_diff = diff.abs();
+            let mut pairs = Vec::with_capacity(k - 1);
+            let mut letters = vec![String::new(); k];
+            letters[ctrl_idx] = "Control".to_string();
 
-            // Exact contrast variance: equals (1/n_i + 1/n_j) identically for One-Way & balanced designs,
-            // and exact LS-means contrast variance for unbalanced multi-way / ANCOVA models.
-            let v_ij = if use_model_lsm {
-                let d_ij: Vec<f64> = level_x_vecs[i]
-                    .iter()
-                    .zip(level_x_vecs[j].iter())
-                    .map(|(a, b)| a - b)
-                    .collect();
-                sol.xtx_pinv.quad_form(&d_ij)?.max(0.0)
-            } else {
-                1.0 / level_ns[i] as f64 + 1.0 / level_ns[j] as f64
-            };
-            let se_diff = (ms_res * v_ij).sqrt();
-
-            let t_stat = if se_diff > EPS_ZERO {
-                abs_diff / se_diff
-            } else if abs_diff > 1e-15 {
-                f64::INFINITY
-            } else {
-                0.0
-            };
-
-            let (q_stat, critical_diff, p_value) = match method {
-                PostHocMethod::TukeyHsd => {
-                    // Tukey-Kramer: q = sqrt(2) * |diff| / SE_diff, HSD = (q_crit / sqrt(2)) * SE_diff
-                    let sqrt2 = std::f64::consts::SQRT_2;
-                    let q = sqrt2 * t_stat;
-                    let crit_diff = (critical_value / sqrt2) * se_diff;
-                    let p = if q.is_finite() {
-                        studentized_range_sf(q, k, df_f)
-                    } else {
-                        0.0
-                    };
-                    (Some(q), crit_diff, p)
+            for i in 0..k {
+                if i == ctrl_idx {
+                    continue;
                 }
-                PostHocMethod::FisherLsd => {
-                    let crit_diff = critical_value * se_diff;
-                    let p = if t_stat.is_finite() {
-                        t_two_tailed_p(t_stat, df_f)
-                    } else {
-                        0.0
-                    };
-                    (None, crit_diff, p)
-                }
-                PostHocMethod::Bonferroni => {
-                    let crit_diff = critical_value * se_diff;
-                    let raw_p = if t_stat.is_finite() {
-                        t_two_tailed_p(t_stat, df_f)
-                    } else {
-                        0.0
-                    };
-                    let p = (raw_p * num_pairs as f64).min(1.0);
-                    (None, crit_diff, p)
-                }
-            };
+                let diff = ls_means[i] - ls_means[ctrl_idx];
+                let abs_diff = diff.abs();
+                let se_diff = contrast_se(i, ctrl_idx)?;
+                let t_stat = if se_diff > EPS_ZERO {
+                    abs_diff / se_diff
+                } else if abs_diff > 1e-15 {
+                    f64::INFINITY
+                } else {
+                    0.0
+                };
+                let critical_diff = d_crit * se_diff;
+                let p_value = if t_stat.is_finite() {
+                    dunnett_two_sided_sf(t_stat, &rhos, df_f)
+                } else {
+                    0.0
+                };
+                let significant = p_value < alpha;
+                letters[i] = if significant {
+                    "B".to_string()
+                } else {
+                    "A".to_string()
+                };
 
-            let significant = p_value < alpha;
-            sig_matrix[i][j] = significant;
-            sig_matrix[j][i] = significant;
+                pairs.push(PostHocPairRow {
+                    level_a: present_levels[i].1.clone(),
+                    level_b: ctrl_name.clone(),
+                    diff,
+                    std_error: se_diff,
+                    t_stat,
+                    q_stat: None,
+                    critical_diff,
+                    p_value,
+                    ci_low: diff - critical_diff,
+                    ci_high: diff + critical_diff,
+                    significant,
+                });
+            }
 
-            pairs.push(PostHocPairRow {
-                level_a: present_levels[i].1.clone(),
-                level_b: present_levels[j].1.clone(),
-                diff,
-                std_error: se_diff,
-                t_stat,
-                q_stat,
-                critical_diff,
-                p_value,
-                ci_low: diff - critical_diff,
-                ci_high: diff + critical_diff,
-                significant,
-            });
+            (d_crit, pairs, letters, Some(ctrl_name))
         }
-    }
+        PostHocMethod::GamesHowell => {
+            let sqrt2 = std::f64::consts::SQRT_2;
+            let mut pairs = Vec::with_capacity(num_pairs);
+            let mut sig_matrix = vec![vec![false; k]; k];
+            let mut q_crit_sum = 0.0;
 
-    let letters = compute_compact_letter_display(&ls_means, &sig_matrix);
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    let diff = ls_means[i] - ls_means[j];
+                    let abs_diff = diff.abs();
+                    let v_sum =
+                        group_vars[i] / level_ns[i] as f64 + group_vars[j] / level_ns[j] as f64;
+                    let df_ij =
+                        welch_satterthwaite_df(group_vars[i], level_ns[i], group_vars[j], level_ns[j]);
+                    let se_diff = v_sum.max(0.0).sqrt();
+                    let t_stat = if se_diff > EPS_ZERO {
+                        abs_diff / se_diff
+                    } else if abs_diff > 1e-15 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    };
+                    let q = if t_stat.is_finite() {
+                        sqrt2 * t_stat
+                    } else {
+                        f64::INFINITY
+                    };
+                    let q_crit_ij = studentized_range_inv(1.0 - alpha, k, df_ij);
+                    q_crit_sum += q_crit_ij;
+                    let critical_diff = (q_crit_ij / sqrt2) * se_diff;
+                    let p_value = if q.is_finite() {
+                        studentized_range_sf(q, k, df_ij)
+                    } else {
+                        0.0
+                    };
+                    let significant = p_value < alpha;
+                    sig_matrix[i][j] = significant;
+                    sig_matrix[j][i] = significant;
+
+                    pairs.push(PostHocPairRow {
+                        level_a: present_levels[i].1.clone(),
+                        level_b: present_levels[j].1.clone(),
+                        diff,
+                        std_error: se_diff,
+                        t_stat,
+                        q_stat: Some(q),
+                        critical_diff,
+                        p_value,
+                        ci_low: diff - critical_diff,
+                        ci_high: diff + critical_diff,
+                        significant,
+                    });
+                }
+            }
+
+            let mean_q_crit = if pairs.is_empty() {
+                f64::NAN
+            } else {
+                q_crit_sum / pairs.len() as f64
+            };
+            let letters = compute_compact_letter_display(&ls_means, &sig_matrix);
+            (mean_q_crit, pairs, letters, None)
+        }
+        PostHocMethod::TukeyHsd | PostHocMethod::FisherLsd | PostHocMethod::Bonferroni => {
+            let critical_value = match method {
+                PostHocMethod::TukeyHsd => studentized_range_inv(1.0 - alpha, k, df_f),
+                PostHocMethod::FisherLsd => t_inv(1.0 - 0.5 * alpha, df_f),
+                PostHocMethod::Bonferroni => {
+                    t_inv(1.0 - alpha / (2.0 * num_pairs as f64), df_f)
+                }
+                _ => unreachable!(),
+            };
+
+            let mut pairs = Vec::with_capacity(num_pairs);
+            let mut sig_matrix = vec![vec![false; k]; k];
+
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    let diff = ls_means[i] - ls_means[j];
+                    let abs_diff = diff.abs();
+
+                    // Exact contrast variance: equals (1/n_i + 1/n_j) identically for One-Way & balanced designs,
+                    // and exact LS-means contrast variance for unbalanced multi-way / ANCOVA models.
+                    let se_diff = contrast_se(i, j)?;
+
+                    let t_stat = if se_diff > EPS_ZERO {
+                        abs_diff / se_diff
+                    } else if abs_diff > 1e-15 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    };
+
+                    let (q_stat, critical_diff, p_value) = match method {
+                        PostHocMethod::TukeyHsd => {
+                            // Tukey-Kramer: q = sqrt(2) * |diff| / SE_diff, HSD = (q_crit / sqrt(2)) * SE_diff
+                            let sqrt2 = std::f64::consts::SQRT_2;
+                            let q = sqrt2 * t_stat;
+                            let crit_diff = (critical_value / sqrt2) * se_diff;
+                            let p = if q.is_finite() {
+                                studentized_range_sf(q, k, df_f)
+                            } else {
+                                0.0
+                            };
+                            (Some(q), crit_diff, p)
+                        }
+                        PostHocMethod::FisherLsd => {
+                            let crit_diff = critical_value * se_diff;
+                            let p = if t_stat.is_finite() {
+                                t_two_tailed_p(t_stat, df_f)
+                            } else {
+                                0.0
+                            };
+                            (None, crit_diff, p)
+                        }
+                        PostHocMethod::Bonferroni => {
+                            let crit_diff = critical_value * se_diff;
+                            let raw_p = if t_stat.is_finite() {
+                                t_two_tailed_p(t_stat, df_f)
+                            } else {
+                                0.0
+                            };
+                            let p = (raw_p * num_pairs as f64).min(1.0);
+                            (None, crit_diff, p)
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    let significant = p_value < alpha;
+                    sig_matrix[i][j] = significant;
+                    sig_matrix[j][i] = significant;
+
+                    pairs.push(PostHocPairRow {
+                        level_a: present_levels[i].1.clone(),
+                        level_b: present_levels[j].1.clone(),
+                        diff,
+                        std_error: se_diff,
+                        t_stat,
+                        q_stat,
+                        critical_diff,
+                        p_value,
+                        ci_low: diff - critical_diff,
+                        ci_high: diff + critical_diff,
+                        significant,
+                    });
+                }
+            }
+
+            let letters = compute_compact_letter_display(&ls_means, &sig_matrix);
+            (critical_value, pairs, letters, None)
+        }
+    };
+
+    let t_ci_pooled = t_inv(1.0 - 0.5 * alpha, df_f);
     let mut levels = Vec::with_capacity(k);
     for i in 0..k {
-        let half_ci = t_ci_level * level_ses[i];
+        let t_ci = if method == PostHocMethod::GamesHowell {
+            t_inv(1.0 - 0.5 * alpha, (level_ns[i] - 1) as f64)
+        } else {
+            t_ci_pooled
+        };
+        let half_ci = t_ci * level_ses[i];
         levels.push(PostHocLevelSummary {
             level: present_levels[i].1.clone(),
             n: level_ns[i],
@@ -3395,6 +3988,8 @@ pub fn compute_post_hoc(
         critical_value,
         levels,
         pairs,
+        variance_test,
+        control_level: control_level_out,
     })
 }
 
@@ -4177,5 +4772,355 @@ mod tests {
         assert!(rep_sat.fit_stats.press.is_nan());
         assert!(rep_sat.fit_stats.pred_r_squared.is_nan());
         assert!(rep_sat.alerts.iter().any(|a| a.code == "SATURATED_MODEL"));
+    }
+
+    fn heteroscedastic_three_group_table() -> DesignTable {
+        // Exact unit-variance base (n = 10, mean = 0, median = 0, sample variance = 1.0)
+        let unit = [-1.5, -1.0, -1.0, -0.5, 0.0, 0.0, 0.5, 1.0, 1.0, 1.5];
+        let groups: [(&str, f64, f64); 3] = [
+            ("LowVarA", 10.0, 1.0),  // variance = 1.0
+            ("LowVarB", 12.5, 1.0),  // variance = 1.0
+            ("HighVarC", 13.5, 5.0), // variance = 25.0
+        ];
+        let levels = vec!["LowVarA".into(), "LowVarB".into(), "HighVarC".into()];
+        let factors = vec![FactorDef::categoric("A", "Treatment", "", levels)];
+        let responses = vec![ResponseDef::new("R1", "Response", "")];
+        let mut rows = Vec::new();
+        let mut ord = 1;
+        for (name, mu, sd) in groups {
+            for &u in &unit {
+                rows.push(RunRow {
+                    std_order: ord,
+                    run_order: ord,
+                    block: 1,
+                    point_type: PointType::Factorial,
+                    factors: vec![FactorValue::Categoric(name.into())],
+                    responses: vec![Some(mu + sd * u)],
+                    ignored: false,
+                    note: String::new(),
+                });
+                ord += 1;
+            }
+        }
+        DesignTable {
+            name: "Heteroscedastic 1-1-25".into(),
+            kind: DesignKind::GeneralFactorial,
+            factors,
+            responses,
+            rows,
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_variance_homogeneity_levene_bf_and_bartlett() {
+        // 1. Montgomery Ex 3.1 (RF Power etch rate: homoscedastic, equal variances assumed)
+        let etch = montgomery_etch_rate_table();
+        let cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        let rep = compute_post_hoc(&etch, &cfg, 0, PostHocMethod::TukeyHsd).unwrap();
+        let vt = rep
+            .variance_test
+            .as_ref()
+            .expect("Variance homogeneity report must be present");
+
+        assert_eq!(vt.num_groups, 4);
+        assert!((vt.levene_bf_df1 - 3.0).abs() < 1e-12);
+        assert!((vt.levene_bf_df2 - 16.0).abs() < 1e-12);
+        assert!((vt.bartlett_df - 3.0).abs() < 1e-12);
+        // Textbook Montgomery Ex 3.1 exact values:
+        // Brown-Forsythe Levene F = 0.195868 (df1=3, df2=16, p ≈ 0.8977)
+        // Bartlett chi2 = 0.433488 (df=3, p ≈ 0.9332)
+        assert!((vt.levene_bf_f - 0.195868).abs() < 1e-5);
+        assert!((vt.levene_bf_p - 0.8977).abs() < 1e-3);
+        assert!((vt.bartlett_chi2 - 0.433488).abs() < 1e-5);
+        assert!((vt.bartlett_p - 0.9332).abs() < 1e-3);
+        assert!(vt.levene_bf_p > 0.05);
+        assert!(vt.bartlett_p > 0.05);
+        assert!(vt.equal_variances_assumed);
+        assert!(!vt.message_en.is_empty());
+        assert!(!vt.message_th.is_empty());
+
+        // 2. Heteroscedastic synthetic dataset (variances 1, 1, 25 -> both p < 0.01)
+        let het = heteroscedastic_three_group_table();
+        let het_cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        let het_rep = compute_post_hoc(&het, &het_cfg, 0, PostHocMethod::TukeyHsd).unwrap();
+        let hvt = het_rep
+            .variance_test
+            .as_ref()
+            .expect("Heteroscedastic variance report must be present");
+
+        assert_eq!(hvt.num_groups, 3);
+        assert!((hvt.levene_bf_df1 - 2.0).abs() < 1e-12);
+        assert!((hvt.levene_bf_df2 - 27.0).abs() < 1e-12);
+        assert!((hvt.bartlett_df - 2.0).abs() < 1e-12);
+        assert!(hvt.levene_bf_p < 0.01);
+        assert!(hvt.bartlett_p < 0.01);
+        assert!(!hvt.equal_variances_assumed);
+        assert!(hvt.message_en.contains("Games-Howell"));
+        assert!(hvt.message_th.contains("Games-Howell"));
+
+        // 3. Edge cases: insufficient replicates -> None; zero variance guarded cleanly
+        let g1 = [1.0];
+        let g2 = [2.0];
+        assert!(compute_variance_homogeneity(&[&g1, &g2], 0.05).is_none());
+
+        let z1 = [5.0, 5.0, 5.0];
+        let z2 = [8.0, 8.0, 8.0];
+        let z_rep = compute_variance_homogeneity(&[&z1, &z2], 0.05).unwrap();
+        assert_eq!(z_rep.bartlett_chi2, 0.0);
+        assert_eq!(z_rep.bartlett_p, 1.0);
+        assert_eq!(z_rep.levene_bf_f, 0.0);
+        assert_eq!(z_rep.levene_bf_p, 1.0);
+        assert!(z_rep.equal_variances_assumed);
+
+        let pos = [1.0, 2.0, 3.0];
+        let mixed_rep = compute_variance_homogeneity(&[&z1, &pos], 0.05).unwrap();
+        assert!(mixed_rep.bartlett_chi2.is_infinite());
+        assert_eq!(mixed_rep.bartlett_p, 0.0);
+    }
+
+    #[test]
+    fn test_dunnett_textbook_critical_values_and_montgomery_etch_rate() {
+        // 1. Verify exact two-sided Dunnett critical values (alpha = 0.05, balanced rho = 0.5)
+        // Textbook Dunnett (1964) / Montgomery Appendix Table VII:
+        // m = 3, df = 16 -> 2.5916 (table: 2.59)
+        // m = 3, df = 20 -> 2.5396 (table: 2.54)
+        // m = 4, df = 20 -> 2.6512 (table: 2.65)
+        // m = 3, df = inf -> 2.3490 (table: 2.35)
+        let d_3_16 = dunnett_two_sided_inv(0.95, &[0.5, 0.5, 0.5], 16.0);
+        let d_3_20 = dunnett_two_sided_inv(0.95, &[0.5, 0.5, 0.5], 20.0);
+        let d_4_20 = dunnett_two_sided_inv(0.95, &[0.5, 0.5, 0.5, 0.5], 20.0);
+        let d_3_inf = dunnett_two_sided_inv(0.95, &[0.5, 0.5, 0.5], f64::INFINITY);
+
+        assert!(
+            (d_3_16 - 2.5916).abs() < 0.001,
+            "m=3, df=16 expected 2.5916, got {}",
+            d_3_16
+        );
+        assert!(
+            (d_3_20 - 2.5396).abs() < 0.001,
+            "m=3, df=20 expected 2.5396, got {}",
+            d_3_20
+        );
+        assert!(
+            (d_4_20 - 2.6512).abs() < 0.001,
+            "m=4, df=20 expected 2.6512, got {}",
+            d_4_20
+        );
+        assert!(
+            (d_3_inf - 2.3490).abs() < 0.001,
+            "m=3, df=inf expected 2.3490, got {}",
+            d_3_inf
+        );
+
+        // Round-trip SF(d_crit) == alpha
+        assert!((dunnett_two_sided_sf(d_3_16, &[0.5, 0.5, 0.5], 16.0) - 0.05).abs() < 1e-6);
+        assert!((dunnett_two_sided_sf(d_4_20, &[0.5, 0.5, 0.5, 0.5], 20.0) - 0.05).abs() < 1e-6);
+
+        // Special case m = 1 must match two-sided Student's t exactly
+        let d_1_16 = dunnett_two_sided_inv(0.95, &[0.5], 16.0);
+        let t_16 = t_inv(0.975, 16.0);
+        assert!((d_1_16 - t_16).abs() < 1e-9);
+
+        // Unbalanced correlation bracket property: t(1 - alpha/2) < d_dunnett < t(1 - alpha/(2m))
+        let unbal_rhos = [4.0 / 9.0, 6.0 / 11.0, 3.0 / 8.0];
+        let d_unbal = dunnett_two_sided_inv(0.95, &unbal_rhos, 16.0);
+        let t_bonf = t_inv(1.0 - 0.05 / 6.0, 16.0);
+        assert!(d_unbal > t_16 && d_unbal < t_bonf);
+
+        // 2. Montgomery Ex 3.1 (RF Power etch rate) with control = "160W"
+        let etch = montgomery_etch_rate_table();
+        let cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        let dunnett = compute_post_hoc_with_control(
+            &etch,
+            &cfg,
+            0,
+            PostHocMethod::Dunnett,
+            Some("160W"),
+        )
+        .unwrap();
+
+        assert_eq!(dunnett.control_level.as_deref(), Some("160W"));
+        assert_eq!(dunnett.pairs.len(), 3);
+        assert!((dunnett.critical_value - 2.59).abs() <= 0.01);
+        assert!(dunnett.variance_test.is_some());
+
+        // All 3 higher power treatments (180W, 200W, 220W) significantly exceed 160W
+        for row in &dunnett.pairs {
+            assert_eq!(row.level_b, "160W");
+            assert!(row.diff > 0.0);
+            assert!(row.q_stat.is_none());
+            assert!(row.significant);
+            assert!(row.p_value < 0.05);
+            assert!(row.ci_low > 0.0 && row.ci_low < row.diff && row.diff < row.ci_high);
+        }
+
+        let letter_for = |lv: &str| {
+            dunnett
+                .levels
+                .iter()
+                .find(|l| l.level == lv)
+                .unwrap()
+                .grouping_letters
+                .clone()
+        };
+        assert_eq!(letter_for("160W"), "Control");
+        assert_eq!(letter_for("180W"), "B");
+        assert_eq!(letter_for("200W"), "B");
+        assert_eq!(letter_for("220W"), "B");
+
+        // Default control (None -> first active level "160W") must match explicit Some("160W")
+        let dunnett_default = compute_post_hoc(&etch, &cfg, 0, PostHocMethod::Dunnett).unwrap();
+        assert_eq!(dunnett_default, dunnett);
+
+        // Non-existent control level must return InvalidInput error
+        assert!(compute_post_hoc_with_control(
+            &etch,
+            &cfg,
+            0,
+            PostHocMethod::Dunnett,
+            Some("999W"),
+        )
+        .is_err());
+
+        // Verify non-significant treatment receives CLD "A" while significant receives "B"
+        let het = heteroscedastic_three_group_table();
+        let het_cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        let d_het = compute_post_hoc_with_control(
+            &het,
+            &het_cfg,
+            0,
+            PostHocMethod::Dunnett,
+            Some("LowVarA"),
+        )
+        .unwrap();
+        let l_a = d_het.levels.iter().find(|l| l.level == "LowVarA").unwrap();
+        let l_b = d_het.levels.iter().find(|l| l.level == "LowVarB").unwrap();
+        let l_c = d_het.levels.iter().find(|l| l.level == "HighVarC").unwrap();
+        assert_eq!(l_a.grouping_letters, "Control");
+        assert_eq!(l_b.grouping_letters, "A"); // diff = 2.5 vs pooled SE ~ 1.33 -> non-significant
+        assert_eq!(l_c.grouping_letters, "B"); // diff = 3.5 vs pooled SE ~ 1.33 -> significant
+    }
+
+    #[test]
+    fn test_games_howell_homoscedastic_and_heteroscedastic() {
+        // 1. Montgomery Ex 3.1 (homoscedastic 4-level etch rate)
+        let etch = montgomery_etch_rate_table();
+        let cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        let gh = compute_post_hoc(&etch, &cfg, 0, PostHocMethod::GamesHowell).unwrap();
+
+        assert_eq!(gh.method, PostHocMethod::GamesHowell);
+        assert!(gh.control_level.is_none());
+        assert!(gh.variance_test.as_ref().unwrap().equal_variances_assumed);
+        assert_eq!(gh.levels.len(), 4);
+        assert_eq!(gh.pairs.len(), 6);
+        for p in &gh.pairs {
+            assert!(p.q_stat.is_some());
+            assert!(p.p_value >= 0.0 && p.p_value <= 1.0);
+            assert!(p.ci_low < p.diff && p.diff < p.ci_high);
+        }
+        // 220W vs 160W is overwhelmingly significant; highest mean (220W) gets letter "a"
+        let p_160_220 = gh
+            .pairs
+            .iter()
+            .find(|p| p.level_a == "160W" && p.level_b == "220W")
+            .unwrap();
+        assert!(p_160_220.significant);
+        assert!(p_160_220.p_value < 0.001);
+        let l220 = gh.levels.iter().find(|l| l.level == "220W").unwrap();
+        assert_eq!(l220.grouping_letters, "a");
+
+        // 2. Heteroscedastic dataset (variances 1, 1, 25; means 10.0, 12.5, 13.5; n = 10 each)
+        let het = heteroscedastic_three_group_table();
+        let het_cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        let gh_het = compute_post_hoc(&het, &het_cfg, 0, PostHocMethod::GamesHowell).unwrap();
+
+        assert!(!gh_het.variance_test.as_ref().unwrap().equal_variances_assumed);
+        assert_eq!(gh_het.pairs.len(), 3);
+
+        // Pair (LowVarA, LowVarB): s1^2 = 1, s2^2 = 1, n = 10 -> SE = sqrt(0.2), df = 18.0
+        let pair_ab = gh_het
+            .pairs
+            .iter()
+            .find(|p| p.level_a == "LowVarA" && p.level_b == "LowVarB")
+            .unwrap();
+        let expected_se_ab = (1.0 / 10.0 + 1.0 / 10.0_f64).sqrt();
+        let expected_df_ab = welch_satterthwaite_df(1.0, 10, 1.0, 10);
+        assert!((expected_df_ab - 18.0).abs() < 1e-12);
+        assert!((pair_ab.std_error - expected_se_ab).abs() < 1e-12);
+        let expected_q_ab = std::f64::consts::SQRT_2 * 2.5 / expected_se_ab;
+        assert!((pair_ab.q_stat.unwrap() - expected_q_ab).abs() < 1e-12);
+        let expected_p_ab = studentized_range_sf(expected_q_ab, 3, expected_df_ab);
+        assert!((pair_ab.p_value - expected_p_ab).abs() < 1e-12);
+        assert!(pair_ab.significant); // Games-Howell detects LowVarA vs LowVarB (p < 0.001)!
+        assert!(pair_ab.ci_low < pair_ab.diff && pair_ab.diff < pair_ab.ci_high);
+
+        // Pair (LowVarA, HighVarC): s1^2 = 1, s3^2 = 25, n = 10 -> SE = sqrt(2.6), df = 9.71885
+        let pair_ac = gh_het
+            .pairs
+            .iter()
+            .find(|p| p.level_a == "LowVarA" && p.level_b == "HighVarC")
+            .unwrap();
+        let expected_se_ac = (1.0 / 10.0 + 25.0 / 10.0_f64).sqrt();
+        let expected_df_ac = welch_satterthwaite_df(1.0, 10, 25.0, 10);
+        assert!((expected_df_ac - (2.6_f64.powi(2) * 9.0 / 6.26)).abs() < 1e-10);
+        assert!((pair_ac.std_error - expected_se_ac).abs() < 1e-12);
+        let expected_q_ac = std::f64::consts::SQRT_2 * 3.5 / expected_se_ac;
+        assert!((pair_ac.q_stat.unwrap() - expected_q_ac).abs() < 1e-12);
+        let expected_p_ac = studentized_range_sf(expected_q_ac, 3, expected_df_ac);
+        assert!((pair_ac.p_value - expected_p_ac).abs() < 1e-12);
+        assert!(!pair_ac.significant); // Huge variance in HighVarC -> NOT significant under Games-Howell!
+        assert!(pair_ac.ci_low < pair_ac.diff && pair_ac.diff < pair_ac.ci_high);
+
+        // CLD consistency: HighVarC shares a letter with both LowVarB and LowVarA, while LowVarB != LowVarA
+        let la = &gh_het.levels.iter().find(|l| l.level == "LowVarA").unwrap().grouping_letters;
+        let lb = &gh_het.levels.iter().find(|l| l.level == "LowVarB").unwrap().grouping_letters;
+        let lc = &gh_het.levels.iter().find(|l| l.level == "HighVarC").unwrap().grouping_letters;
+        assert!(!la.chars().any(|c| lb.contains(c)));
+        assert!(lc.chars().any(|c| la.contains(c)));
+        assert!(lc.chars().any(|c| lb.contains(c)));
+
+        // Edge case: Games-Howell returns InsufficientData when a level has n = 1
+        let single_rep = DesignTable {
+            name: "Single Rep".into(),
+            kind: DesignKind::GeneralFactorial,
+            factors: vec![FactorDef::categoric("A", "G", "", vec!["L1".into(), "L2".into()])],
+            responses: vec![ResponseDef::new("R1", "Y", "")],
+            rows: vec![
+                RunRow {
+                    std_order: 1,
+                    run_order: 1,
+                    block: 1,
+                    point_type: PointType::Factorial,
+                    factors: vec![FactorValue::Categoric("L1".into())],
+                    responses: vec![Some(10.0)],
+                    ignored: false,
+                    note: String::new(),
+                },
+                RunRow {
+                    std_order: 2,
+                    run_order: 2,
+                    block: 1,
+                    point_type: PointType::Factorial,
+                    factors: vec![FactorValue::Categoric("L2".into())],
+                    responses: vec![Some(12.0)],
+                    ignored: false,
+                    note: String::new(),
+                },
+                RunRow {
+                    std_order: 3,
+                    run_order: 3,
+                    block: 1,
+                    point_type: PointType::Factorial,
+                    factors: vec![FactorValue::Categoric("L2".into())],
+                    responses: vec![Some(13.0)],
+                    ignored: false,
+                    note: String::new(),
+                },
+            ],
+            notes: String::new(),
+        };
+        let s_cfg = AnalysisConfig::new(0, vec![ModelTerm::main(0)]);
+        assert!(compute_post_hoc(&single_rep, &s_cfg, 0, PostHocMethod::GamesHowell).is_err());
     }
 }

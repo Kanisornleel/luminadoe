@@ -65,6 +65,26 @@ const DESIGN_FAMILIES = [
     allowCategoric: false,
   },
   {
+    kind: 'DefinitiveScreening',
+    badge: 'DSD',
+    badgeClass: 'badge-primary',
+    titleKey: 'wizard.dsd',
+    descKey: 'wizard.dsdDesc',
+    minFactors: 3,
+    maxFactors: 12,
+    allowCategoric: false,
+  },
+  {
+    kind: 'DOptimal',
+    badge: 'D-Opt',
+    badgeClass: 'badge-violet',
+    titleKey: 'wizard.dOptimal',
+    descKey: 'wizard.dOptimalDesc',
+    minFactors: 1,
+    maxFactors: 12,
+    allowCategoric: true,
+  },
+  {
     kind: 'TwoLevelFactorial',
     badge: '2^k',
     badgeClass: 'badge-good',
@@ -119,6 +139,21 @@ const DESIGN_FAMILIES = [
     allowCategoric: true,
   },
 ];
+
+function formatDesignKind(kind) {
+  const map = {
+    CentralComposite: bi('Central Composite (CCD)', 'Central Composite (CCD)'),
+    BoxBehnken: bi('Box-Behnken (BBD)', 'Box-Behnken (BBD)'),
+    DefinitiveScreening: bi('Definitive Screening (DSD)', 'Definitive Screening (DSD)'),
+    DOptimal: bi('D-Optimal Custom', 'D-Optimal (กำหนดเอง)'),
+    TwoLevelFactorial: bi('2-Level Factorial (2^k)', 'แฟกทอเรียล 2 ระดับ (2^k)'),
+    FractionalFactorial: bi('Fractional Factorial', 'แฟกทอเรียลเศษส่วน'),
+    PlackettBurman: bi('Plackett-Burman', 'Plackett-Burman'),
+    GeneralFactorial: bi('General Factorial', 'แฟกทอเรียลหลายระดับ'),
+    HistoricalData: bi('Historical / Custom', 'ข้อมูลกำหนดเอง'),
+  };
+  return map[kind] || kind || '—';
+}
 
 // Exact match to standard_fractional_generators in crates/doe_core/src/designs.rs
 const FRACTIONAL_CATALOG = {
@@ -194,6 +229,37 @@ function createDefaultDrafts() {
       responses: [{ name: 'Conversion', units: '%' }],
       center_points: 3,
       blocks: 1,
+      randomize: false,
+      seed: 42,
+    },
+    DefinitiveScreening: {
+      name: 'Definitive Screening Study',
+      factors: [
+        { name: 'Temperature', units: '°C', type: 'Numeric', low: 60, high: 90, levelsStr: '' },
+        { name: 'pH', units: '', type: 'Numeric', low: 5.5, high: 7.5, levelsStr: '' },
+        { name: 'Agitation', units: 'rpm', type: 'Numeric', low: 200, high: 400, levelsStr: '' },
+        { name: 'Feed Rate', units: 'mL/min', type: 'Numeric', low: 2, high: 8, levelsStr: '' },
+        { name: 'Dissolved O2', units: '%', type: 'Numeric', low: 20, high: 60, levelsStr: '' },
+      ],
+      responses: [{ name: 'Yield', units: '%' }],
+      extra_center_points: 0,
+      blocks: 1,
+      randomize: false,
+      seed: 42,
+    },
+    DOptimal: {
+      name: 'D-Optimal Custom Study',
+      factors: [
+        { name: 'Temperature', units: '°C', type: 'Numeric', low: 120, high: 180, levelsStr: 'Low, High' },
+        { name: 'Pressure', units: 'bar', type: 'Numeric', low: 2, high: 6, levelsStr: 'Low, High' },
+        { name: 'Time', units: 'min', type: 'Numeric', low: 30, high: 90, levelsStr: 'Low, High' },
+      ],
+      responses: [{ name: 'Yield', units: '%' }],
+      model_order: 'Quadratic',
+      num_runs: 15,
+      _num_runs_manual: false,
+      center_points: 0,
+      num_starts: 16,
       randomize: false,
       seed: 42,
     },
@@ -274,6 +340,48 @@ const drafts = createDefaultDrafts();
    Live Design Estimation Helpers
    ========================================================================== */
 
+function computeDsdConferenceOrder(k) {
+  return k <= 4 ? 4 : k % 2 === 0 ? k : k + 1;
+}
+
+function computeDOptimalParamCount(factors, modelOrder) {
+  const list = Array.isArray(factors) ? factors : [];
+  const dfs = list.map((f) => {
+    if (f?.type === 'Categoric') {
+      const unique = Array.from(
+        new Set(
+          String(f.levelsStr || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      );
+      return Math.max(1, unique.length - 1);
+    }
+    return 1;
+  });
+
+  // Intercept + main effects
+  let p = 1 + dfs.reduce((a, b) => a + b, 0);
+  if (modelOrder === 'Linear') return p;
+
+  // 2-factor interactions
+  for (let i = 0; i < dfs.length; i++) {
+    for (let j = i + 1; j < dfs.length; j++) {
+      p += dfs[i] * dfs[j];
+    }
+  }
+  if (modelOrder === '2FI') return p;
+
+  // Pure quadratic terms for numeric factors only
+  for (let i = 0; i < list.length; i++) {
+    if (list[i]?.type !== 'Categoric') {
+      p += 1;
+    }
+  }
+  return p;
+}
+
 function computePreviewStats(kind, d) {
   const k = d.factors.length;
   if (kind === 'CentralComposite') {
@@ -311,6 +419,29 @@ function computePreviewStats(kind, d) {
     return {
       runs: edge + nc,
       detail: `${edge} edge + ${nc} center · ${d.blocks} ${bi('block(s)', 'บล็อก')}`,
+    };
+  }
+  if (kind === 'DefinitiveScreening') {
+    const m = computeDsdConferenceOrder(k);
+    const extra = Math.min(10, Math.max(0, Math.round(Number(d.extra_center_points) || 0)));
+    const totalCenters = 1 + extra;
+    const total = 2 * m + totalCenters;
+    const blocks = Number(d.blocks) === 2 ? 2 : 1;
+    return {
+      runs: total,
+      detail: `2×${m} edge + ${totalCenters} center (C_${m}) · ${blocks} ${bi('block(s)', 'บล็อก')}`,
+    };
+  }
+  if (kind === 'DOptimal') {
+    const order = d.model_order || 'Quadratic';
+    const p = computeDOptimalParamCount(d.factors, order);
+    const n = Math.max(0, Math.round(Number(d.num_runs) || 0));
+    const cp = Math.max(0, Math.round(Number(d.center_points) || 0));
+    const starts = Math.min(40, Math.max(4, Math.round(Number(d.num_starts) || 16)));
+    const warn = n < p ? ` · ⚠ N < p (${p})` : '';
+    return {
+      runs: n,
+      detail: `${order} (p = ${p})${cp > 0 ? ` · ${cp} center` : ''} · ${starts} ${bi('starts', 'รอบสุ่ม')}${warn}`,
     };
   }
   if (kind === 'TwoLevelFactorial') {
@@ -534,6 +665,77 @@ function buildDesignPayload(kind, d) {
       };
     }
 
+    case 'DefinitiveScreening': {
+      const extraCenterPoints = Math.min(
+        10,
+        Math.max(0, Math.round(Number(d.extra_center_points) || 0))
+      );
+      const blocks = Number(d.blocks) === 2 ? 2 : 1;
+      return {
+        name,
+        factors,
+        responses,
+        extra_center_points: extraCenterPoints,
+        blocks,
+        randomize: Boolean(d.randomize),
+        seed: Math.max(0, Math.round(Number(d.seed) || 42)),
+      };
+    }
+
+    case 'DOptimal': {
+      const modelOrder = ['Linear', '2FI', 'Quadratic'].includes(d.model_order)
+        ? d.model_order
+        : 'Quadratic';
+      const p = computeDOptimalParamCount(d.factors, modelOrder);
+      const numRuns = Math.round(Number(d.num_runs) || 0);
+      if (!Number.isFinite(numRuns) || numRuns < p) {
+        throw new Error(
+          bi(
+            `Target Runs (N = ${numRuns}) must be at least the number of model parameters p = ${p} (recommended: ${p + 5}).`,
+            `จำนวนการทดลอง (N = ${numRuns}) ต้องไม่น้อยกว่าจำนวนพารามิเตอร์ของแบบจำลอง p = ${p} (แนะนำ: ${p + 5})`
+          )
+        );
+      }
+      if (numRuns > 500) {
+        throw new Error(
+          bi(
+            'D-Optimal design supports at most 500 runs.',
+            'แผน D-Optimal รองรับสูงสุด 500 การทดลอง'
+          )
+        );
+      }
+      const centerPoints = Math.min(10, Math.max(0, Math.round(Number(d.center_points) || 0)));
+      if (centerPoints > numRuns) {
+        throw new Error(
+          bi(
+            `Center Points (${centerPoints}) cannot exceed Target Runs (${numRuns}).`,
+            `จำนวนจุดศูนย์กลาง (${centerPoints}) ต้องไม่เกินจำนวนการทดลอง (${numRuns})`
+          )
+        );
+      }
+      const hasNumeric = factors.some((f) => f.type === 'Numeric');
+      if (centerPoints > 0 && !hasNumeric) {
+        throw new Error(
+          bi(
+            'Center Points require at least one numeric factor.',
+            'การกำหนดจุดศูนย์กลางต้องมีปัจจัยเชิงตัวเลขอย่างน้อย 1 ปัจจัย'
+          )
+        );
+      }
+      const numStarts = Math.min(40, Math.max(4, Math.round(Number(d.num_starts) || 16)));
+      return {
+        name,
+        factors,
+        responses,
+        model_order: modelOrder,
+        num_runs: numRuns,
+        center_points: centerPoints,
+        num_starts: numStarts,
+        randomize: Boolean(d.randomize),
+        seed: Math.max(0, Math.round(Number(d.seed) || 42)),
+      };
+    }
+
     case 'TwoLevelFactorial':
       return {
         name,
@@ -727,12 +929,16 @@ export function renderWizard(container, ctx) {
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(265px,1fr));gap:10px;">
         ${(cachedSamples || [])
           .map((s) => {
-            const desc = lang === 'th' ? s.description_th || s.description_en : s.description_en;
+            const title = lang === 'th' ? s.title_th || s.title : s.title_en || s.title;
+            const desc =
+              lang === 'th'
+                ? s.description_th || s.description_en
+                : s.description_en || s.description_th;
             const isLoading = loadingSampleId === s.id;
             const badgeClass =
-              s.kind === 'CentralComposite'
+              s.kind === 'CentralComposite' || s.kind === 'DefinitiveScreening'
                 ? 'badge-primary'
-                : s.kind === 'BoxBehnken'
+                : s.kind === 'BoxBehnken' || s.kind === 'DOptimal'
                   ? 'badge-violet'
                   : s.kind === 'GeneralFactorial'
                     ? 'badge-warn'
@@ -747,11 +953,11 @@ export function renderWizard(container, ctx) {
               >
                 <div class="flex-col gap-1">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="glass-badge ${badgeClass}">${escapeHtml(s.kind)}</span>
+                    <span class="glass-badge ${badgeClass}">${escapeHtml(formatDesignKind(s.kind))}</span>
                     <span class="text-xs text-muted mono">${s.runs} ${escapeHtml(bi('runs', 'แถว'))}</span>
                   </div>
                   <div style="font-weight:700;font-size:var(--text-sm);color:var(--text-primary);margin-top:2px;">
-                    ${escapeHtml(s.title)}
+                    ${escapeHtml(title)}
                   </div>
                   <div class="text-xs text-muted" style="line-height:1.45;">
                     ${escapeHtml(desc)}
@@ -900,6 +1106,159 @@ export function renderWizard(container, ctx) {
               <span class="text-xs">${escapeHtml(d.randomize ? t('common.yes') : t('common.no'))}</span>
             </label>
           </div>
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('wizard.seed'))}</label>
+            <input type="number" min="0" step="1" class="glass-input num" data-opt="seed" value="${escapeHtml(d.seed)}" ${d.randomize ? '' : 'disabled'} />
+          </div>
+        </div>
+      `;
+    }
+
+    if (kind === 'DefinitiveScreening') {
+      const m = computeDsdConferenceOrder(k);
+      const extra = Math.min(10, Math.max(0, Math.round(Number(d.extra_center_points) || 0)));
+      const totalRuns = 2 * m + 1 + extra;
+      return `
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(bi('Extra Center Points', 'จุดศูนย์กลางเพิ่มเติม'))}</label>
+            <input type="number" min="0" max="10" step="1" class="glass-input num" data-opt="extra_center_points" value="${escapeHtml(d.extra_center_points)}" />
+            <span class="form-hint" data-dsd-runs-hint>${escapeHtml(
+              bi(
+                `Total runs = 2×${m} + 1 + ${extra} = ${totalRuns} (m = ${m} conference matrix)`,
+                `จำนวนการทดลองรวม = 2×${m} + 1 + ${extra} = ${totalRuns} แถว (เมทริกซ์ C_${m})`
+              )
+            )}</span>
+          </div>
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('wizard.blocks'))}</label>
+            <select class="glass-select" data-opt="blocks">
+              <option value="1" ${Number(d.blocks) === 1 ? 'selected' : ''}>1 (${escapeHtml(bi('Unblocked', 'ไม่แบ่งบล็อก'))})</option>
+              <option value="2" ${Number(d.blocks) === 2 ? 'selected' : ''}>2 (${escapeHtml(bi('Orthogonal Fold-Over Blocks', 'แบ่ง 2 บล็อกตั้งฉาก'))})</option>
+            </select>
+            <span class="form-hint">${escapeHtml(
+              bi(
+                'Main effects remain strictly orthogonal to 2FIs, quadratics, and blocks.',
+                'อิทธิพลหลักตั้งฉากกับ 2FI กำลังสอง และบล็อกอย่างสมบูรณ์'
+              )
+            )}</span>
+          </div>
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('wizard.randomize'))}</label>
+            <label class="flex items-center gap-2" style="min-height:33px;">
+              <input type="checkbox" data-opt-bool="randomize" ${d.randomize ? 'checked' : ''} />
+              <span class="text-xs">${escapeHtml(d.randomize ? t('common.yes') : t('common.no'))}</span>
+            </label>
+          </div>
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('wizard.seed'))}</label>
+            <input type="number" min="0" step="1" class="glass-input num" data-opt="seed" value="${escapeHtml(d.seed)}" ${d.randomize ? '' : 'disabled'} />
+          </div>
+        </div>
+      `;
+    }
+
+    if (kind === 'DOptimal') {
+      const order = ['Linear', '2FI', 'Quadratic'].includes(d.model_order)
+        ? d.model_order
+        : 'Quadratic';
+      const p = computeDOptimalParamCount(d.factors, order);
+      const rec = p + 5;
+      const n = Math.round(Number(d.num_runs) || 0);
+      const hasNumeric = d.factors.some((f) => f.type !== 'Categoric');
+      const isTooSmall = n < p;
+      return `
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('model.orderPreset'))}</label>
+            <select class="glass-select" data-opt="model_order">
+              <option value="Linear" ${order === 'Linear' ? 'selected' : ''}>${escapeHtml(t('model.order.Linear'))}</option>
+              <option value="2FI" ${order === '2FI' ? 'selected' : ''}>${escapeHtml(t('model.order.2FI'))}</option>
+              <option value="Quadratic" ${order === 'Quadratic' ? 'selected' : ''}>${escapeHtml(t('model.order.Quadratic'))}</option>
+            </select>
+            <span class="form-hint" data-dopt-params-hint>${escapeHtml(
+              bi(
+                `Model parameters p = ${p} (min N = ${p}, recommended = ${rec})`,
+                `พารามิเตอร์โมเดล p = ${p} (ขั้นต่ำ N = ${p}, แนะนำ = ${rec})`
+              )
+            )}</span>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label">
+              ${escapeHtml(bi('Target Runs (N)', 'จำนวนการทดลองเป้าหมาย (N)'))}
+              <button
+                type="button"
+                class="glass-btn glass-btn-ghost glass-btn-sm"
+                data-action="dopt-recommended"
+                style="margin-left:6px;padding:1px 7px;font-size:11px;min-height:0;"
+                title="${escapeHtml(bi('Set to recommended p + 5 runs', 'ตั้งค่าเป็นจำนวนที่แนะนำ p + 5'))}"
+              >
+                ${escapeHtml(bi(`Rec: ${rec}`, `แนะนำ: ${rec}`))}
+              </button>
+            </label>
+            <input
+              type="number"
+              min="${p}"
+              max="500"
+              step="1"
+              class="glass-input num"
+              data-opt="num_runs"
+              value="${escapeHtml(d.num_runs)}"
+              style="${isTooSmall ? 'border-color:var(--accent-danger,#dc2626);' : ''}"
+            />
+            <span
+              class="form-hint"
+              data-dopt-hint
+              style="${isTooSmall ? 'color:var(--accent-danger,#dc2626);font-weight:600;' : ''}"
+            >${escapeHtml(
+              isTooSmall
+                ? bi(
+                    `⚠ N (${n}) must be ≥ model parameters p (${p}).`,
+                    `⚠ จำนวนแถว N (${n}) ต้องมากกว่าหรือเท่ากับ p (${p})`
+                  )
+                : bi(
+                    `OK: ${n - p} extra degrees of freedom beyond p = ${p}.`,
+                    `พร้อมใช้งาน: มีองศาอิสระเพิ่ม ${n - p} จาก p = ${p}`
+                  )
+            )}</span>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('wizard.centerPoints'))}</label>
+            <input
+              type="number"
+              min="0"
+              max="10"
+              step="1"
+              class="glass-input num"
+              data-opt="center_points"
+              value="${escapeHtml(hasNumeric ? d.center_points : 0)}"
+              ${hasNumeric ? '' : 'disabled'}
+            />
+            <span class="form-hint">${escapeHtml(
+              hasNumeric
+                ? bi('Forced center runs (0–10) included inside N.', 'จุดศูนย์กลางบังคับ (0–10) รวมอยู่ใน N')
+                : bi('Requires at least one numeric factor.', 'ต้องมีปัจจัยตัวเลขอย่างน้อย 1 ปัจจัย')
+            )}</span>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(bi('Multi-Start Exchanges', 'จำนวนรอบสุ่ม Exchange'))}</label>
+            <input type="number" min="4" max="40" step="1" class="glass-input num" data-opt="num_starts" value="${escapeHtml(d.num_starts)}" />
+            <span class="form-hint">${escapeHtml(
+              bi('4–40 random restarts (default 16) for higher D-efficiency.', '4–40 รอบเริ่มต้น (ค่าเริ่มต้น 16) เพื่อเพิ่ม D-efficiency')
+            )}</span>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label">${escapeHtml(t('wizard.randomize'))}</label>
+            <label class="flex items-center gap-2" style="min-height:33px;">
+              <input type="checkbox" data-opt-bool="randomize" ${d.randomize ? 'checked' : ''} />
+              <span class="text-xs">${escapeHtml(d.randomize ? t('common.yes') : t('common.no'))}</span>
+            </label>
+          </div>
+
           <div class="form-field">
             <label class="form-label">${escapeHtml(t('wizard.seed'))}</label>
             <input type="number" min="0" step="1" class="glass-input num" data-opt="seed" value="${escapeHtml(d.seed)}" ${d.randomize ? '' : 'disabled'} />
@@ -1314,6 +1673,22 @@ export function renderWizard(container, ctx) {
       if (!validBlocks.includes(Number(d.blocks))) {
         d.blocks = 1;
       }
+    } else if (kind === 'DefinitiveScreening') {
+      if (Number(d.blocks) !== 1 && Number(d.blocks) !== 2) {
+        d.blocks = 1;
+      }
+    } else if (kind === 'DOptimal') {
+      const order = ['Linear', '2FI', 'Quadratic'].includes(d.model_order)
+        ? d.model_order
+        : 'Quadratic';
+      d.model_order = order;
+      const p = computeDOptimalParamCount(d.factors, order);
+      if (!d._num_runs_manual) {
+        d.num_runs = p + 5;
+      }
+      if (!d.factors.some((f) => f.type !== 'Categoric')) {
+        d.center_points = 0;
+      }
     } else if (kind === 'FractionalFactorial') {
       const catalog = FRACTIONAL_CATALOG[k] || [];
       if (catalog.length && !catalog.some((e) => e.p === Number(d.fraction_p))) {
@@ -1512,6 +1887,14 @@ export function renderWizard(container, ctx) {
 
   function updateLivePreviewBadges() {
     const d = drafts[activeKind];
+    if (activeKind === 'DOptimal' && !d._num_runs_manual) {
+      const pAuto = computeDOptimalParamCount(d.factors, d.model_order || 'Quadratic');
+      d.num_runs = pAuto + 5;
+      const runsInput = container.querySelector('[data-opt="num_runs"]');
+      if (runsInput && document.activeElement !== runsInput) {
+        runsInput.value = String(d.num_runs);
+      }
+    }
     const preview = computePreviewStats(activeKind, d);
     const runsEl = container.querySelector('[data-preview-runs]');
     const detailEl = container.querySelector('[data-preview-detail]');
@@ -1520,6 +1903,55 @@ export function renderWizard(container, ctx) {
     if (detailEl) detailEl.textContent = `· ${preview.detail}`;
     if (footerEl) {
       footerEl.textContent = `${preview.runs} ${bi('runs', 'การทดลอง')} · ${d.factors.length} ${bi('factors', 'ปัจจัย')} · ${d.responses.length} ${bi('response(s)', 'ผลตอบสนอง')}`;
+    }
+
+    if (activeKind === 'DefinitiveScreening') {
+      const m = computeDsdConferenceOrder(d.factors.length);
+      const extra = Math.min(10, Math.max(0, Math.round(Number(d.extra_center_points) || 0)));
+      const totalRuns = 2 * m + 1 + extra;
+      const dsdHint = container.querySelector('[data-dsd-runs-hint]');
+      if (dsdHint) {
+        dsdHint.textContent = bi(
+          `Total runs = 2×${m} + 1 + ${extra} = ${totalRuns} (m = ${m} conference matrix)`,
+          `จำนวนการทดลองรวม = 2×${m} + 1 + ${extra} = ${totalRuns} แถว (เมทริกซ์ C_${m})`
+        );
+      }
+    } else if (activeKind === 'DOptimal') {
+      const order = d.model_order || 'Quadratic';
+      const p = computeDOptimalParamCount(d.factors, order);
+      const rec = p + 5;
+      const n = Math.round(Number(d.num_runs) || 0);
+      const isTooSmall = n < p;
+      const paramsHint = container.querySelector('[data-dopt-params-hint]');
+      const runsHint = container.querySelector('[data-dopt-hint]');
+      const runsInput = container.querySelector('[data-opt="num_runs"]');
+      const recBtn = container.querySelector('[data-action="dopt-recommended"]');
+      if (paramsHint) {
+        paramsHint.textContent = bi(
+          `Model parameters p = ${p} (min N = ${p}, recommended = ${rec})`,
+          `พารามิเตอร์โมเดล p = ${p} (ขั้นต่ำ N = ${p}, แนะนำ = ${rec})`
+        );
+      }
+      if (recBtn) {
+        recBtn.textContent = bi(`Rec: ${rec}`, `แนะนำ: ${rec}`);
+      }
+      if (runsInput) {
+        runsInput.min = String(p);
+        runsInput.style.borderColor = isTooSmall ? 'var(--accent-danger,#dc2626)' : '';
+      }
+      if (runsHint) {
+        runsHint.style.color = isTooSmall ? 'var(--accent-danger,#dc2626)' : '';
+        runsHint.style.fontWeight = isTooSmall ? '600' : '';
+        runsHint.textContent = isTooSmall
+          ? bi(
+              `⚠ N (${n}) must be ≥ model parameters p (${p}).`,
+              `⚠ จำนวนแถว N (${n}) ต้องมากกว่าหรือเท่ากับ p (${p})`
+            )
+          : bi(
+              `OK: ${n - p} extra degrees of freedom beyond p = ${p}.`,
+              `พร้อมใช้งาน: มีองศาอิสระเพิ่ม ${n - p} จาก p = ${p}`
+            );
+      }
     }
   }
 
@@ -1651,13 +2083,33 @@ export function renderWizard(container, ctx) {
       });
     });
 
+    // D-Optimal recommended runs button
+    container.querySelector('[data-action="dopt-recommended"]')?.addEventListener('click', () => {
+      if (activeKind !== 'DOptimal') return;
+      const p = computeDOptimalParamCount(d.factors, d.model_order || 'Quadratic');
+      d._num_runs_manual = false;
+      d.num_runs = p + 5;
+      render();
+    });
+
     // Options edits
     container.querySelectorAll('[data-opt]').forEach((el) => {
       const key = el.getAttribute('data-opt');
       const evtName = el.tagName === 'SELECT' ? 'change' : 'input';
       el.addEventListener(evtName, (e) => {
         d[key] = el.type === 'number' ? Number(e.target.value) : e.target.value;
-        if (key === 'alpha_mode' || key === 'blocks' || key === 'fraction_p' || key === 'num_runs') {
+        if (activeKind === 'DOptimal' && key === 'num_runs') {
+          d._num_runs_manual = true;
+          updateLivePreviewBadges();
+          return;
+        }
+        if (
+          key === 'alpha_mode' ||
+          key === 'blocks' ||
+          key === 'fraction_p' ||
+          key === 'model_order' ||
+          (key === 'num_runs' && activeKind === 'PlackettBurman')
+        ) {
           render();
         } else {
           updateLivePreviewBadges();
